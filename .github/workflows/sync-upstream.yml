@@ -1,0 +1,112 @@
+name: Sync AliasMode upstream
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      auto_merge:
+        description: Enable GitHub auto-merge after required checks
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: sync-aliasmode-upstream
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+      - name: Refresh the upstream mirror and prepare a merge PR
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          AUTO_MERGE: ${{ inputs.auto_merge || 'false' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/aliasmode/aliasmode.git
+          git fetch --no-tags upstream main:refs/remotes/upstream/main
+          git fetch --prune origin
+          git push origin refs/remotes/upstream/main:refs/heads/upstream
+
+          if git merge-base --is-ancestor upstream/main origin/main; then
+            echo 'main already includes upstream/main.'
+            exit 0
+          fi
+
+          branch=sync/upstream-main
+          lease=$(git rev-parse --verify "refs/remotes/origin/$branch" 2>/dev/null || true)
+          git switch -C "$branch" origin/main
+          body=$(mktemp)
+          commit_count=$(git rev-list --count origin/main..upstream/main)
+          git log -n 200 --format='- %h %s' origin/main..upstream/main > "$body"
+          if [ "$commit_count" -gt 200 ]; then
+            printf '\nShowing the latest 200 of %s commits. Open the Commits tab for the full list.\n' "$commit_count" >> "$body"
+          fi
+          title='Sync AliasMode upstream main'
+          conflict_title='AliasMode upstream merge conflicts'
+
+          # Keep the existing PR head when the same two commits already merged cleanly.
+          parents="$(git rev-parse origin/main) $(git rev-parse upstream/main)"
+          if [ -n "$lease" ] && [ "$(git show -s --format=%P "$lease")" = "$parents" ]; then
+            git switch --detach "$lease"
+          fi
+          if ! git merge --no-edit upstream/main; then
+            if ! git rev-parse --verify MERGE_HEAD >/dev/null; then
+              exit 1
+            fi
+            {
+              echo 'The following paths need a manual merge.'
+              echo '```text'
+              git diff --name-only --diff-filter=U
+              echo '```'
+              echo '```sh'
+              echo 'git fetch origin && git checkout -b sync/upstream-main origin/main && git merge origin/upstream'
+              echo '```'
+              echo 'Resolve the conflicts, commit the merge, then push a review branch and open a pull request.'
+              echo
+              echo '### Upstream commits'
+              cat "$body"
+            } > "$body.conflict"
+            git merge --abort
+            cat "$body.conflict" >> "$GITHUB_STEP_SUMMARY"
+            issue=$(gh issue list --state open --limit 100 --json number,title \
+              --jq '.[] | select(.title == "AliasMode upstream merge conflicts") | .number' | head -n 1)
+            if [ -n "$issue" ]; then
+              gh issue edit "$issue" --body-file "$body.conflict"
+            else
+              gh issue create --title "$conflict_title" --body-file "$body.conflict"
+            fi
+            exit 0
+          fi
+
+          {
+            printf 'Merge `%s` from AliasMode upstream into `main`.\n\n' "$(git rev-parse upstream/main)"
+            echo '### Upstream commits'
+            cat "$body"
+          } > "$body.pr"
+
+          git push --force-with-lease="refs/heads/$branch:$lease" origin "HEAD:refs/heads/$branch"
+          pr=$(gh pr list --state open --head "$branch" --base main --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "$title" --body-file "$body.pr"
+          else
+            pr=$(gh pr create --head "$branch" --base main --title "$title" --body-file "$body.pr")
+          fi
+          if [ "$AUTO_MERGE" = true ]; then
+            if ! gh pr merge "$pr" --auto --merge; then
+              echo 'GitHub could not enable auto-merge. Review the PR and merge after checks pass.' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi

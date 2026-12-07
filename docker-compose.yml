@@ -1,0 +1,44 @@
+name: aliasmode-docker
+
+services:
+  aliasmode:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    platform: linux/amd64
+    image: aliasmode-docker:latest
+    container_name: aliasmode-docker
+    restart: unless-stopped
+    ports:
+      - "${COMPANY_BIND_IP:-0.0.0.0}:14800:14800"
+      - "${DASHBOARD_BIND_IP:-127.0.0.1}:50420:50420"
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor=unconfined
+    shm_size: "1gb"
+    environment:
+      TZ: Asia/Shanghai
+      COMPANY_PASSWORD: ${COMPANY_PASSWORD:-}
+      PERSONAL_CONNECTION_FILE: ${PERSONAL_CONNECTION_FILE:-}
+      ACCOUNT_BROWSER_DATA: /data/account-browser
+      PERSONAL_REMOTE: "1"
+      PERSONAL_DIR: /data/account-browser/remote-personal
+      REMOTE_IDLE_ROOT: /data/account-browser/remote-personal/native-idle
+      COMPANY_HOST: 0.0.0.0
+      COMPANY_PORT: "14800"
+      PERSONAL_IDLE_MS: "180000"
+      COMPANY_MAX_CONTEXTS: "8"
+      COMPANY_MAX_PER_OWNER: "2"
+      COMPANY_RESERVE_GB: "1"
+      CHROME_NO_SANDBOX: "1"
+      MIHOMO_BIN: /usr/local/bin/mihomo
+      MIHOMO_DATA_DIR: /data/account-browser/mihomo
+      MIHOMO_CONFIG_FILE: /data/account-browser/mihomo/config.yaml
+      MIHOMO_SUBSCRIPTION_URL: ""
+      MIHOMO_DEFAULT_PROXY: ""
+    volumes:
+      - ./data:/data
+      - ./remote-state:/var/lib/account-browser-remote
+      - ./browser-homes:/home
+      # - ./personal-connection.json:/data/account-browser/personal-connection.json:ro

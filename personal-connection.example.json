@@ -1,0 +1,9 @@
+{
+  "protocol": "account-browser-wps-connection-v1",
+  "endpoint": "https://www.kdocs.cn/api/v3/ide/file/REPLACE_FILE_ID/script/REPLACE_SCRIPT_ID/sync_task",
+  "storage": "cell",
+  "profileIds": [],
+  "autoDiscover": true,
+  "token": "REPLACE_WITH_WPS_TOKEN",
+  "password": "REPLACE_WITH_SYNC_PASSWORD"
+}

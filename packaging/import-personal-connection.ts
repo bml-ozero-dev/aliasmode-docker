@@ -11,10 +11,13 @@ export async function importPersonalConnection(dataRoot: string, seedPath: strin
   if(existsSync(configPath) && existsSync(secretPath)) return { configured:true, preserved:true };
   if(existsSync(configPath) || existsSync(secretPath)) throw Error('现有连接资料不完整，已保留原资料，请先修复连接');
   if(!existsSync(seedPath)) throw Error('个人安装包缺少连接资料');
-  const seed=JSON.parse(readFileSync(seedPath,'utf8'));
-  if(seed.protocol!=='account-browser-personal-seed-v1'||typeof seed.key!=='string')throw Error('个人连接资料格式不正确');
-  const connection=await decryptTransfer(seed.connection,seed.key);
-  if(connection.protocol!=='account-browser-wps-connection-v1'||connection.storage!=='cell'||!Array.isArray(connection.profileIds)||(!connection.profileIds.length&&connection.autoDiscover!==true)||connection.profileIds.some((id:any)=>typeof id!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.test(id))||typeof connection.token!=='string'||!connection.token.trim()||typeof connection.password!=='string'||connection.password.length<12)throw Error('个人连接资料不完整');
+  const seed=JSON.parse(readFileSync(seedPath,'utf8').replace(/^\uFEFF/,''));
+  let connection=seed;
+  if(seed?.protocol==='account-browser-personal-seed-v1'){
+    if(typeof seed.key!=='string')throw Error('个人连接资料格式不正确');
+    connection=await decryptTransfer(seed.connection,seed.key);
+  }
+  if(connection?.protocol!=='account-browser-wps-connection-v1'||connection.storage!=='cell'||!Array.isArray(connection.profileIds)||(!connection.profileIds.length&&connection.autoDiscover!==true)||connection.profileIds.some((id:any)=>typeof id!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.test(id))||typeof connection.token!=='string'||!connection.token.trim()||typeof connection.password!=='string'||connection.password.length<12)throw Error('个人连接资料不完整');
   const endpoint=validateWpsEndpoint(connection.endpoint);
   if(connection.transport==='cli' && (typeof connection.cliToken!=='string'||connection.cliToken.length<30||connection.cliToken.length>8192||/[\r\n]/.test(connection.cliToken)||typeof connection.cliTarget?.fileId!=='string'||!connection.cliTarget.fileId||!Number.isSafeInteger(connection.cliTarget.sheetId)))throw Error('命令行同步连接资料不完整');
   mkdirSync(dataRoot,{recursive:true});

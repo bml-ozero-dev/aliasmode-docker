@@ -1,0 +1,12 @@
+{
+  "port": 14800,
+  "maxContexts": 20,
+  "maxPerBrowser": 2,
+  "reserveMemoryGB": 24,
+  "disconnectCloseSeconds": 180,
+  "host": "0.0.0.0",
+  "lanMode": "auto",
+  "lanBindMode": "all",
+  "lanIp": "auto",
+  "preferredInterface": ""
+}

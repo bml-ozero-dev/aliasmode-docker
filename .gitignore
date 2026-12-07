@@ -33,3 +33,17 @@ extensions/
 
 # Per-install device identity
 .operator-id
+
+# Linux Docker state and private connection files
+personal-connection.json
+server-private.json
+.wps-credential.key
+*.secret.dpapi
+*.tar.gz
+__pycache__/
+*.pyc
+/data/
+/remote-state/
+/browser-homes/
+/runtime/
+!/remote-entry/config.json

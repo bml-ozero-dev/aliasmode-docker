@@ -1,0 +1,45 @@
+name: Docker CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check entrypoint syntax and tracked files
+        run: |
+          sh -n docker-entrypoint.sh
+          test -x docker-entrypoint.sh
+          python3 - <<'PY'
+          import pathlib
+          import subprocess
+
+          source_files = subprocess.check_output(['git', 'ls-files', '-z']).split(b'\0')
+          forbidden_parts = {'node_modules', '__pycache__', 'data', 'remote-state', 'browser-homes'}
+          forbidden_files = {'personal-connection.json', 'server-private.json', '.wps-credential.key'}
+          violations = []
+          for filename in filter(None, source_files):
+              path = pathlib.Path(filename.decode())
+              if (forbidden_parts.intersection(path.parts) or path.name in forbidden_files
+                  or path.name.endswith(('.secret.dpapi', '.tar.gz', '.pyc'))
+                  or path.stat().st_size > 10_000_000):
+                  violations.append(str(path))
+          if violations:
+              raise SystemExit('Unexpected tracked files:\n' + '\n'.join(violations))
+          PY
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
