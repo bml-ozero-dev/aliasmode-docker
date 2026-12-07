@@ -52,7 +52,8 @@ const launcher = new Launcher({ localService: true, store, sharedLibrary, autofi
   expectedFirefoxBinarySha256: settings.firefoxBinarySha256 ?? runtimePins.firefox?.sha256,
   nativeSchedulingProfiles: settings.nativeSchedulingProfiles,
   baseArgs: [`--aliasmode-launcher-pid=${process.pid}`,
-    ...(process.platform === "linux" && process.getuid?.() === 0 ? ["--no-sandbox"] : [])], log });
+    ...(process.platform === "linux" && (process.getuid?.() === 0 || process.env.CHROME_NO_SANDBOX === "1")
+      ? ["--no-sandbox"] : [])], log });
 await launcher.reconcileOrphans();
 await launcher.certifySurvivors();
 const wpsSync = await makeWpsSyncRuntime({ root: paths.root, store, launcher, log, sharedLibrary });

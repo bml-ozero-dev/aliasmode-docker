@@ -2207,6 +2207,51 @@ test("buildArgs accepts the fixed Automation runtime flag bundle", () => {
   store.close();
 });
 
+test.skipIf(process.platform !== "linux")("buildArgs accepts Linux container flags from the host", () => {
+  const store = seeded();
+  try {
+    const profile = store.getProfile("k1d0cd11")!;
+    const launcher = new ProductionLauncher({
+      store,
+      baseArgs: ["--no-sandbox", "--disable-dev-shm-usage", "--restore-last-session"],
+    });
+    const args = launcher.buildArgs(profile, 9333, "/data", []);
+    expect(args).toContain("--no-sandbox");
+    expect(args).toContain("--disable-dev-shm-usage");
+    expect(args).not.toContain("--restore-last-session");
+  } finally {
+    store.close();
+  }
+});
+
+test("buildArgs rejects Linux container flags from the external launch API", () => {
+  const store = seeded();
+  try {
+    const profile = store.getProfile("k1d0cd11")!;
+    const launcher = new ProductionLauncher({ store });
+    for (const flag of ["--no-sandbox", "--disable-dev-shm-usage"]) {
+      expect(() => launcher.buildArgs(profile, 9333, "/data", [flag]))
+        .toThrow(`unsafe launch_args rejected: ${flag}`);
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test("buildArgs rejects host arguments that override proxy or profile isolation", () => {
+  const store = seeded();
+  try {
+    const profile = store.getProfile("k1d0cd11")!;
+    for (const flag of ["--proxy-server=http://127.0.0.1:9999", "--user-data-dir=/tmp/unmanaged"]) {
+      const launcher = new ProductionLauncher({ store, baseArgs: [flag] });
+      expect(() => launcher.buildArgs(profile, 9333, "/data", []))
+        .toThrow(`unsafe launch_args rejected: ${flag}`);
+    }
+  } finally {
+    store.close();
+  }
+});
+
 test("buildArgs keeps Chromium 155 Google logins off the TPM binding and merges a forwarded --disable-features", () => {
   const store = seeded();
   const f = fleet();

@@ -482,6 +482,16 @@ export function validateForwardedLaunchArgs(args: string[]): string[] {
   return accepted;
 }
 
+function validateHostBaseArgs(args: string[]): string[] {
+  const baseArgs = args.filter(arg => !arg.startsWith("--restore-last-session"));
+  if (process.platform === "linux") {
+    // Only host-supplied arguments can configure container sandbox and shared memory behavior.
+    validateForwardedLaunchArgs(baseArgs.filter(arg => arg !== "--no-sandbox" && arg !== "--disable-dev-shm-usage"));
+    return baseArgs;
+  }
+  return validateForwardedLaunchArgs(baseArgs);
+}
+
 function isHttpUrl(raw: string): boolean {
   try {
     const u = new URL(raw);
@@ -1532,10 +1542,7 @@ export class Launcher {
     assertBasicPrivacy(profile, privacyRule);
     const { chromeArgs } = splitLaunchUrls(launchArgs);
     const forwardedArgs = validateForwardedLaunchArgs(chromeArgs);
-    // Base arguments reach the same command line as API arguments. Apply the
-    // existing allowlist so they cannot override the proxy/DNS/RTC boundary.
-    const baseArgs = this.unsafeDisableIdentityGates ? this.baseArgs
-      : validateForwardedLaunchArgs(this.baseArgs.filter(arg => !arg.startsWith("--restore-last-session")));
+    const baseArgs = this.unsafeDisableIdentityGates ? this.baseArgs : validateHostBaseArgs(this.baseArgs);
     // Open the window at a FRACTION of the profile's resolution (default: 65% width,
     // 90% height → a tall, narrow window so the operator can line several profiles up
     // side by side instead of each browser filling the display. This is only the OS
