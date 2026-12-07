@@ -57,6 +57,10 @@ jobs:
           fi
           title='Sync AliasMode upstream main'
           conflict_title='AliasMode upstream merge conflicts'
+          find_conflict_issue() {
+            gh issue list --state open --search "\"$conflict_title\" in:title" --json number,title \
+              --jq '[.[] | select(.title == "AliasMode upstream merge conflicts") | .number][0] // empty'
+          }
 
           # Keep the existing PR head when the same two commits already merged cleanly.
           parents="$(git rev-parse origin/main) $(git rev-parse upstream/main)"
@@ -82,8 +86,7 @@ jobs:
             } > "$body.conflict"
             git merge --abort
             cat "$body.conflict" >> "$GITHUB_STEP_SUMMARY"
-            issue=$(gh issue list --state open --limit 100 --json number,title \
-              --jq '.[] | select(.title == "AliasMode upstream merge conflicts") | .number' | head -n 1)
+            issue=$(find_conflict_issue)
             if [ -n "$issue" ]; then
               gh issue edit "$issue" --body-file "$body.conflict"
             else
@@ -105,6 +108,14 @@ jobs:
           else
             pr=$(gh pr create --head "$branch" --base main --title "$title" --body-file "$body.pr")
           fi
+
+          issue=$(find_conflict_issue)
+          if [ -n "$issue" ]; then
+            pr_url=$(gh pr view "$pr" --json url --jq '.url')
+            gh issue close "$issue" --reason completed \
+              --comment "Upstream now merges cleanly. See the sync pull request: $pr_url"
+          fi
+
           if [ "$AUTO_MERGE" = true ]; then
             if ! gh pr merge "$pr" --auto --merge; then
               echo 'GitHub could not enable auto-merge. Review the PR and merge after checks pass.' >> "$GITHUB_STEP_SUMMARY"
