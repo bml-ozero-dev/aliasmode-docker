@@ -6,10 +6,17 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, win32 } from "node:path";
+import { runCurlDirectFirst } from "./system-proxy.ts";
+
+/** A program in Windows' System32 folder by full path, so it starts even when PATH has no System32. */
+export function windowsSystemTool(name: string): string {
+  return win32.join(process.env.SystemRoot || "C:\\Windows", "System32", name);
+}
 
 export const CLOAKBROWSER_WRAPPER_VERSION = "0.4.11";
 export const CLOAKBROWSER_VERSION = "146.0.7680.177.5";
@@ -48,6 +55,47 @@ export async function sha256File(path: string): Promise<string> {
   return hash.digest("hex");
 }
 
+const fileHashes = new Map<string, { identity: string; sha256: string }>();
+
+function fileIdentity(path: string): { identity: string; ctimeMs: number } {
+  const stat = statSync(path);
+  return { identity: [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":"), ctimeMs: stat.ctimeMs };
+}
+
+/**
+ * sha256File, read again only when the file's identity changes: path, device and inode, size,
+ * mtime and ctime. A replaced file gets a new inode; any write in place updates ctime, which
+ * programs cannot set back. A file changed in the last 2 s is not remembered, because a second
+ * write in the same timestamp tick could keep the identity.
+ */
+export async function sha256FileCached(path: string, hashFile = sha256File): Promise<string> {
+  const before = fileIdentity(path);
+  const known = fileHashes.get(path);
+  if (known?.identity === before.identity) return known.sha256;
+  const startedAt = Date.now();
+  const sha256 = await hashFile(path);
+  if (fileIdentity(path).identity === before.identity && startedAt - before.ctimeMs >= 2000) {
+    fileHashes.set(path, { identity: before.identity, sha256 });
+  } else {
+    fileHashes.delete(path);
+  }
+  return sha256;
+}
+
+// Antivirus can briefly hold freshly extracted files open, so Windows refuses the rename.
+export async function renameWhenUnlocked(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (attempt >= 20 || !["EPERM", "EACCES", "EBUSY"].includes(code)) throw error;
+      await Bun.sleep(500);
+    }
+  }
+}
+
 async function preparePinnedWindowsArchive(cacheDir: string): Promise<void> {
   mkdirSync(cacheDir, { recursive: true });
   const archivePath = join(cacheDir, `${CLOAKBROWSER_VERSION}-${WINDOWS_ARCHIVE_NAME}`);
@@ -58,18 +106,22 @@ async function preparePinnedWindowsArchive(cacheDir: string): Promise<void> {
     let downloaded = false;
     for (const url of WINDOWS_ARCHIVE_URLS) {
       try {
-        const download = Bun.spawn([
-          "curl.exe",
-          "--fail",
-          "--location",
-          "--retry",
-          "2",
-          "--retry-all-errors",
-          "--output",
-          archivePath,
-          url,
-        ], { stdout: "inherit", stderr: "inherit" });
-        if (await download.exited === 0 &&
+        const exitCode = await runCurlDirectFirst(url, async (routingArgs) => {
+          const download = Bun.spawn([
+            windowsSystemTool("curl.exe"),
+            "--fail",
+            "--location",
+            "--retry",
+            "2",
+            "--retry-all-errors",
+            ...routingArgs,
+            "--output",
+            archivePath,
+            url,
+          ], { stdout: "inherit", stderr: "inherit" });
+          return download.exited;
+        });
+        if (exitCode === 0 &&
           await sha256File(archivePath) === CLOAKBROWSER_WINDOWS_X64_ARCHIVE_SHA256) {
           downloaded = true;
           break;
@@ -87,7 +139,7 @@ async function preparePinnedWindowsArchive(cacheDir: string): Promise<void> {
   rmSync(extractRoot, { recursive: true, force: true });
   mkdirSync(extractRoot, { recursive: true });
   try {
-    const extraction = Bun.spawn(["tar.exe", "-xf", archivePath, "-C", extractRoot], {
+    const extraction = Bun.spawn([windowsSystemTool("tar.exe"), "-xf", archivePath, "-C", extractRoot], {
       stdout: "ignore",
       stderr: "inherit",
     });
@@ -97,7 +149,7 @@ async function preparePinnedWindowsArchive(cacheDir: string): Promise<void> {
       throw new Error("pinned CloakBrowser archive contained an unexpected Windows x64 executable");
     }
     rmSync(binaryDir, { recursive: true, force: true });
-    renameSync(extractRoot, binaryDir);
+    await renameWhenUnlocked(extractRoot, binaryDir);
   } finally {
     rmSync(extractRoot, { recursive: true, force: true });
   }

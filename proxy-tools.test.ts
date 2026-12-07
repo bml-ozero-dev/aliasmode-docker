@@ -13,8 +13,8 @@ function setup(ids = ["p1", "p2"]) {
   const store = new ProfileStore(":memory:"); stores.push(store);
   for (const id of ids) store.upsertProfile({ ...buildNewProfile({ name: id, group: "folder", proxy }, () => false), id });
   const blocked = new Set<string>();
-  const launcher = { profileDeletionBlocked: (id: string) => blocked.has(id) } as unknown as Launcher;
-  const options: UiRuntimeOptions = {};
+  const launcher = { cacheCleanupSettled: async () => {}, profileDeletionBlocked: (id: string) => blocked.has(id) } as unknown as Launcher;
+  const options: UiRuntimeOptions = { timezoneFetch: async () => new Response('{"status":"success","timezone":"Europe/London"}') };
   const request = (action: string, body: unknown, extra: UiRuntimeOptions = options, headers = { "Content-Type": "application/json" }) =>
     handleUiRequest(new Request(`http://localhost/ui/api/proxies/${action}`, { method: "POST", headers, body: JSON.stringify(body) }), launcher, store, null, extra).then((r) => r!);
   const preview = async () => (await request("preview", { scope: { all: true }, mode: "list", input: "new.example:9000\nnew.example:9001" })).json() as Promise<ProxyPreview>;
@@ -60,19 +60,42 @@ test("stale and running rows are skipped independently; failed-only retry requir
   expect(store.getProfile("p2")!.proxy!.port).toBe("9001");
 });
 
-test("bulk replacements preserve timezone without a lookup", async () => {
+test("bulk replacements keep a language the user set", async () => {
   const { store, request, preview, options } = setup(["p1"]);
   const before = store.getProfile("p1")!;
   before.timezone = "America/Los_Angeles";
+  before.locale = "en-GB";
   store.upsertProfile(before);
-  let lookups = 0;
-  options.timezoneFetch = async () => { lookups++; return new Response("{}"); };
+  options.timezoneFetch = async () => new Response('{"status":"success","timezone":"Europe/Paris"}');
+  const result = await preview();
+  await events(await request("apply", { previewId: result.previewId }));
+  expect(store.getProfile("p1")).toMatchObject({ timezone: "Europe/Paris", locale: "en-GB" });
+});
+
+test("bulk replacements set the new proxy's timezone and language and keep the saved ones when the lookup fails", async () => {
+  for (const [body, timezone, locale] of [['{"status":"success","timezone":"Europe/Paris"}', "Europe/Paris", "fr-FR"], ["{}", "America/Los_Angeles", "en-US"]] as const) {
+    const { store, request, preview, options } = setup(["p1"]);
+    const before = store.getProfile("p1")!;
+    before.timezone = "America/Los_Angeles";
+    before.locale = "en-US";
+    store.upsertProfile(before);
+    options.timezoneFetch = async () => new Response(body);
+    const result = await preview();
+    const output = await events(await request("apply", { previewId: result.previewId }));
+    expect(output.find((e) => e.type === "replacement")?.row.status).toBe("updated");
+    expect(store.getProfile("p1")!.proxy!.host).toBe("new.example");
+    expect(store.getProfile("p1")!.timezone).toBe(timezone);
+    expect(store.getProfile("p1")!.locale).toBe(locale);
+  }
+});
+
+test("a profile starting while timezone lookup runs is never changed", async () => {
+  const { store, request, preview, blocked, options } = setup(["p1"]);
+  options.timezoneFetch = async () => { blocked.add("p1"); return new Response("{}"); };
   const result = await preview();
   const output = await events(await request("apply", { previewId: result.previewId }));
-  expect(output.find((e) => e.type === "replacement")?.row.status).toBe("updated");
-  expect(lookups).toBe(0);
-  expect(store.getProfile("p1")!.proxy!.host).toBe("new.example");
-  expect(store.getProfile("p1")!.timezone).toBe("America/Los_Angeles");
+  expect(output.find((e) => e.type === "replacement")?.row.code).toBe("profile_open");
+  expect(store.getProfile("p1")!.proxy!.host).toBe("old.example");
 });
 
 test("bulk checks stream redacted deduplicated results without opening a browser", async () => {

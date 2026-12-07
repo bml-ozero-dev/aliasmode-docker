@@ -1,7 +1,9 @@
 import { normalizeProfileEngine } from "./firefox-config.ts";
+import { normalizeProfileHardware, normalizeProfileIdentity } from "./fingerprint.ts";
 import type { CookieRecord, Profile } from "./types.ts";
 import { MAX_CUSTOM_NO_LENGTH, MAX_SCREEN_DIMENSION, MIN_SCREEN_HEIGHT, MIN_SCREEN_WIDTH } from "./parse.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
+import { normalizeProfileLocale } from "./profile-locale.ts";
 
 const REQUIRED_STRING_FIELDS = [
   "accId",
@@ -53,11 +55,22 @@ function assertCookie(value: unknown, index: number): asserts value is CookieRec
   }
 }
 
+/** A Windows display scale: 1 (100%) to 5 (500%). */
+export function isDisplayScale(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1 && value <= 5;
+}
+
 /** Runtime validation for every full-profile persistence boundary. */
 export function assertValidProfile(value: unknown): asserts value is Profile {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("profile must be an object");
   const profile = value as Record<string, unknown>;
   normalizeProfileEngine(profile.engine, profile.firefox);
+  normalizeProfileHardware(profile.hardware);
+  if (profile.localeManual !== undefined && profile.localeManual !== true) throw new Error("profile localeManual must be true when present");
+  if (normalizeProfileIdentity(profile.identity) && !profile.chromiumRuntime) throw new Error("only AliasMode Chromium profiles store an identity");
+  if (profile.timezoneManual !== undefined && profile.timezoneManual !== true) throw new Error("profile timezoneManual must be true when present");
+  if (profile.blockMedia !== undefined && profile.blockMedia !== true) throw new Error("profile blockMedia must be true when present");
+  if (profile.displayScale !== undefined && !isDisplayScale(profile.displayScale)) throw new Error("profile displayScale must be a number from 1 to 5");
   assertSafeProfileId(profile.id);
 
   for (const field of REQUIRED_STRING_FIELDS) {
@@ -110,6 +123,7 @@ export function assertValidProfile(value: unknown): asserts value is Profile {
   profile.cookies.forEach(assertCookie);
   if (typeof profile.seeded !== "boolean") throw new Error("profile seeded must be boolean");
 
+  normalizeProfileLocale(profile.locale);
   const timezone = profile.timezone as string;
   if (timezone) {
     try {

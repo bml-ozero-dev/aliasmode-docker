@@ -294,6 +294,9 @@ try {
     }
   }
   $acceptanceStateOwned = $true
+  # Closing the window must quit; without this the first close asks to keep running in the tray.
+  New-Item -ItemType Directory -Force $defaultDataRoot | Out-Null
+  @{ version = 1; closeToTray = $false } | ConvertTo-Json -Compress | Set-Content (Join-Path $defaultDataRoot "tray.json")
   $install = Start-Process -PassThru $oldInstaller -ArgumentList @("/S", "/D=$installRoot")
   if (-not $install.WaitForExit(300000)) {
     Stop-ProcessTree $install
@@ -304,7 +307,7 @@ try {
   $activeRecord = Wait-AliasModeReady $appPath $previousVersion
   $checks.previousVersionReady = $true
   $mode = Invoke-RestMethod "$($activeRecord.Origin)/ui/api/app-mode"
-  if ($mode.mode -eq "unconfigured") {
+  if ($mode.mode -ne "local") {
     Invoke-RestMethod "$($activeRecord.Origin)/ui/api/app-mode" `
       -Method Post `
       -ContentType "application/json" `
@@ -340,6 +343,9 @@ try {
     throw "candidate updater did not exit"
   }
   if ($updater.ExitCode -ne 0) { throw "candidate updater exited with code $($updater.ExitCode)" }
+  if (Test-Path -LiteralPath (Join-Path $installRoot "playwright\python")) {
+    throw "update kept the Python runtime that earlier versions bundled"
+  }
   $checks.passiveUpdateCompleted = $true
 
   Set-AcceptanceStage "verifying-preserved-state"

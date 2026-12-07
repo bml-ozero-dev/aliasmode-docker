@@ -1,3 +1,4 @@
+import { zstdCompressSync } from "node:zlib";
 import { normalizeSecureServiceUrl } from "./app-config.ts";
 import {
   CLOUD_API_BASE_PATH,
@@ -7,6 +8,8 @@ import {
   type AcceptLegalResponse,
   type BootstrapRequest,
   type BootstrapResponse,
+  type CheckpointOpenRequest,
+  type CheckpointOpenResponse,
   type CloseOpenConflict,
   type CloseOpenRequest,
   type CloseOpenResponse,
@@ -25,6 +28,7 @@ import {
   type ImportProfilesRequest,
   type ImportProfilesResponse,
   type SetFolderGrantResponse,
+  type SetProfileGrantResponse,
   type SetFolderExtensionDefaultsRequest,
   type SetFolderExtensionDefaultsResponse,
   type ListFoldersResponse,
@@ -53,12 +57,34 @@ import {
   type PublishScriptInput,
   type PublishedScriptsQuery,
   type ListPublishedScriptsResponse,
+  type AiUsageResponse,
+  type GetWalletResponse,
+  type CreateDepositRequest,
+  type DepositResponse,
+  type GetSupportResponse,
+  type CreateSupportRequest,
+  type CreateSupportResponse,
+  type UpdateSupportProfileRequest,
+  type SupportProfileResponse,
+  type ProxyCatalogResponse,
+  type CreateProxyPurchaseRequest,
+  type ProxyPurchaseResponse,
+  type ListPurchasedProxiesResponse,
+  type SetAutoRenewResponse,
+  type NobleProxyHandoffResponse,
+  type StoreEventsRequest,
+  type StoreEventsResponse,
 } from "./contracts/cloud-v1.ts";
 
 export type CloudFetch = (url: string, init?: RequestInit) => Promise<Response>;
 export type CloudCredentialProvider = () => string | undefined | Promise<string | undefined>;
 
 const DEFAULT_CLOUD_REQUEST_TIMEOUT_MS = 30_000;
+/** A profile with its saved session can be megabytes; it is read whole (see readResponseText). */
+const SESSION_BODY_TIMEOUT_MS = 120_000;
+// Saved sessions are mostly text and shrink about 8x; Cloud decodes zstd bodies (aliasmode-cloud 687bd10).
+const COMPRESS_BODY_BYTES = 64 * 1024;
+const AI_CHAT_TIMEOUT_MS = 300_000;
 
 export type CloudRequestFailure =
   | { kind: "transport"; retryable: true }
@@ -95,8 +121,32 @@ export interface CloudClientOptions {
   requestTimeoutMs?: number;
 }
 
+/**
+ * Reading a body chunk by chunk leaks native memory in Bun 1.2 (oven-sh/bun#18488; about the
+ * response size each time), so only the roster, which needs a silence limit on slow links, reads
+ * its body that way. Every other response is read whole.
+ */
+async function readResponseText(response: Response, progress?: () => void): Promise<string> {
+  if (!response.body || !progress) return response.text();
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    progress();
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
 interface CallResponseOptions<T> {
   anonymous?: boolean;
+  /** Restart the silence limit at each body chunk (a large roster on a slow link). */
+  progressive?: boolean;
+  /** Time for a body read whole once its headers arrived (a large saved session on a slow link). */
+  bodyTimeoutMs?: number;
+  /** Silence limit for a slow answer (an AI model call), instead of the default. */
+  timeoutMs?: number;
   notModified?: () => T;
   received?: (response: Response, body: T) => void;
 }
@@ -106,6 +156,7 @@ export class CloudClient {
   private readonly fetchFn: CloudFetch;
   private readonly requestTimeoutMs: number;
   private profileRoster?: { etag: string; response: ListProfilesResponse };
+  private rosterInFlight?: Promise<ListProfilesResponse>;
 
   constructor(private readonly options: CloudClientOptions) {
     this.baseUrl = normalizeSecureServiceUrl(options.baseUrl, "AliasMode Cloud");
@@ -129,6 +180,13 @@ export class CloudClient {
       if (deviceCredential) headers.set("x-aliasmode-device", deviceCredential);
     }
     if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
+    // The silence limit cannot see upload progress, so a large upload gets the session body time.
+    let uploadTimeoutMs: number | undefined;
+    if (typeof init.body === "string" && Buffer.byteLength(init.body) >= COMPRESS_BODY_BYTES) {
+      init = { ...init, body: zstdCompressSync(Buffer.from(init.body)) };
+      headers.set("content-encoding", "zstd");
+      uploadTimeoutMs = Math.max(responseOptions.timeoutMs ?? this.requestTimeoutMs, SESSION_BODY_TIMEOUT_MS);
+    }
 
     const controller = new AbortController();
     const upstreamSignal = init.signal;
@@ -136,18 +194,24 @@ export class CloudClient {
     if (upstreamSignal?.aborted) abortFromUpstream();
     else upstreamSignal?.addEventListener("abort", abortFromUpstream, { once: true });
 
+    // The limit covers silence, not total transfer time: a large roster on a
+    // slow link keeps arriving and must not fail only because it needs longer.
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, reject) => {
+    let rejectTimeout!: (error: CloudRequestError) => void;
+    const timeout = new Promise<never>((_, reject) => { rejectTimeout = reject; });
+    const restartTimeout = (ms = this.requestTimeoutMs) => {
+      if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         const error = new CloudRequestError(
-          `AliasMode Cloud request ${path} timed out after ${this.requestTimeoutMs}ms`,
+          `AliasMode Cloud request ${path} timed out after ${ms}ms`,
           { kind: "timeout", retryable: true },
         );
         controller.abort(error);
-        reject(error);
-      }, this.requestTimeoutMs);
+        rejectTimeout(error);
+      }, ms);
       if (timer && typeof timer === "object" && "unref" in timer) timer.unref();
-    });
+    };
+    restartTimeout(uploadTimeoutMs ?? responseOptions.timeoutMs);
 
     try {
       const request = Promise.resolve().then(async () => {
@@ -165,6 +229,7 @@ export class CloudClient {
             { cause: error },
           );
         }
+        restartTimeout(Math.max(responseOptions.timeoutMs ?? this.requestTimeoutMs, responseOptions.bodyTimeoutMs ?? 0));
         if (response.status === 304) {
           if (!responseOptions.notModified) {
             throw new Error(`AliasMode Cloud ${path} returned an unexpected not-modified response`);
@@ -173,7 +238,7 @@ export class CloudClient {
         }
         let text: string;
         try {
-          text = await response.text();
+          text = await readResponseText(response, responseOptions.progressive ? () => restartTimeout() : undefined);
         } catch (error) {
           throw new CloudRequestError(
             `AliasMode Cloud response ${path} could not be read`,
@@ -269,8 +334,24 @@ export class CloudClient {
     return this.call("/workspace/folders");
   }
 
-  createFolder(name: string): Promise<{ ok: true; folder: CloudFolder }> {
-    return this.call("/workspace/folders", { method: "POST", body: JSON.stringify({ name }) });
+  createFolder(name: string, parentName?: string | null): Promise<{ ok: true; folder: CloudFolder }> {
+    return this.call("/workspace/folders", { method: "POST", body: JSON.stringify({ name, parentName }) });
+  }
+
+  moveFolder(name: string, parentName: string | null): Promise<{ ok: true; folder: CloudFolder }> {
+    return this.call(`/workspace/folders/${encodeURIComponent(name)}/move`, {
+      method: "POST", body: JSON.stringify({ parentName }),
+    });
+  }
+
+  setProfileGrant(profileId: string, accountId: string, permission: FolderPermission): Promise<SetProfileGrantResponse> {
+    return this.call(`/profiles/${encodeURIComponent(profileId)}/grants/${encodeURIComponent(accountId)}`, {
+      method: "PUT", body: JSON.stringify({ permission }),
+    });
+  }
+
+  removeProfileGrant(profileId: string, accountId: string): Promise<{ ok: true }> {
+    return this.call(`/profiles/${encodeURIComponent(profileId)}/grants/${encodeURIComponent(accountId)}`, { method: "DELETE" });
   }
 
   renameFolder(name: string, nextName: string): Promise<{ ok: true; folder: CloudFolder }> {
@@ -308,7 +389,7 @@ export class CloudClient {
       `/workspace/folders/${encodeURIComponent(name)}/extensions`,
       { method: "PUT", body: JSON.stringify(request) },
     );
-    this.profileRoster = undefined;
+    this.forgetRoster();
     return response;
   }
 
@@ -373,9 +454,13 @@ export class CloudClient {
   }
 
   listProfiles(): Promise<ListProfilesResponse> {
+    // Callers share one download: on a slow link a large roster takes longer
+    // than the dashboard poll, and parallel copies split the bandwidth.
+    if (this.rosterInFlight) return this.rosterInFlight;
     const headers = new Headers();
     if (this.profileRoster) headers.set("if-none-match", this.profileRoster.etag);
-    return this.call("/profiles", { headers }, {
+    const request = this.call<ListProfilesResponse>("/profiles", { headers }, {
+      progressive: true,
       notModified: () => {
         if (!this.profileRoster) throw new Error("AliasMode Cloud profile roster cache is empty");
         return this.profileRoster.response;
@@ -384,7 +469,82 @@ export class CloudClient {
         const etag = response.headers.get("etag");
         this.profileRoster = etag ? { etag, response: body } : undefined;
       },
+    }).finally(() => {
+      if (this.rosterInFlight === request) this.rosterInFlight = undefined;
     });
+    this.rosterInFlight = request;
+    return request;
+  }
+
+  /** After a write, the next roster must be a new fetch, not the cached or in-flight one. */
+  private forgetRoster(): void {
+    this.profileRoster = undefined;
+    this.rosterInFlight = undefined;
+  }
+
+  /** One agent model call, charged to the free AI allowance and then the wallet. */
+  aiChat(body: unknown, signal?: AbortSignal): Promise<any> {
+    return this.call("/ai/chat", { method: "POST", body: JSON.stringify(body), signal }, { timeoutMs: AI_CHAT_TIMEOUT_MS });
+  }
+
+  aiUsage(): Promise<AiUsageResponse> {
+    return this.call("/ai/usage", { cache: "no-store" });
+  }
+
+  getWallet(): Promise<GetWalletResponse> {
+    return this.call("/wallet", { cache: "no-store" });
+  }
+
+  createDeposit(request: CreateDepositRequest): Promise<DepositResponse> {
+    return this.call("/wallet/deposits", { method: "POST", body: JSON.stringify(request) });
+  }
+
+  getDeposit(depositId: string): Promise<DepositResponse> {
+    return this.call(`/wallet/deposits/${encodeURIComponent(depositId)}`, { cache: "no-store" });
+  }
+
+  /** Support tiers and this account's supporter record. Older Clouds answer 404. */
+  getSupport(): Promise<GetSupportResponse> {
+    return this.call("/support", { cache: "no-store" });
+  }
+
+  createSupport(request: CreateSupportRequest): Promise<CreateSupportResponse> {
+    return this.call("/support", { method: "POST", body: JSON.stringify(request) });
+  }
+
+  updateSupportProfile(request: UpdateSupportProfileRequest): Promise<SupportProfileResponse> {
+    return this.call("/support/profile", { method: "PATCH", body: JSON.stringify(request) });
+  }
+
+  /** Cancels monthly support; the perks stay until they lapse. */
+  cancelSupportMonthly(): Promise<SupportProfileResponse> {
+    return this.call("/support/monthly", { method: "DELETE" });
+  }
+
+  getProxyCatalog(): Promise<ProxyCatalogResponse> {
+    return this.call("/proxies/catalog", { cache: "no-store" });
+  }
+
+  purchaseProxies(request: CreateProxyPurchaseRequest): Promise<ProxyPurchaseResponse> {
+    return this.call("/proxies/purchases", { method: "POST", body: JSON.stringify(request) });
+  }
+
+  listPurchasedProxies(): Promise<ListPurchasedProxiesResponse> {
+    return this.call("/proxies", { cache: "no-store" });
+  }
+
+  setProxyAutoRenew(orderId: string, enabled: boolean): Promise<SetAutoRenewResponse> {
+    return this.call(`/proxies/orders/${encodeURIComponent(orderId)}/auto-renew`, { method: "POST", body: JSON.stringify({ enabled }) });
+  }
+
+  /** A short-lived link that signs the workspace owner in to NobleProxy. Older Clouds answer 404. */
+  createNobleProxyHandoff(): Promise<NobleProxyHandoffResponse> {
+    return this.call("/nobleproxy/handoff", { method: "POST" });
+  }
+
+  /** Store placement events for the conversion report. Older Clouds answer 404. */
+  postStoreEvents(request: StoreEventsRequest): Promise<StoreEventsResponse> {
+    return this.call("/store/events", { method: "POST", body: JSON.stringify(request) });
   }
 
   listProfileProxies(signal?: AbortSignal): Promise<ListProfileProxiesResponse> {
@@ -392,7 +552,7 @@ export class CloudClient {
   }
 
   getProfile(profileId: string): Promise<GetProfileResponse> {
-    return this.call(`/profiles/${encodeURIComponent(profileId)}`);
+    return this.call(`/profiles/${encodeURIComponent(profileId)}`, {}, { bodyTimeoutMs: SESSION_BODY_TIMEOUT_MS });
   }
 
   updateProfile(profileId: string, request: UpdateProfileRequest): Promise<UpdateProfileResponse> {
@@ -439,7 +599,7 @@ export class CloudClient {
       method: "POST",
       body: JSON.stringify(request),
     });
-    this.profileRoster = undefined;
+    this.forgetRoster();
     return response;
   }
 
@@ -448,7 +608,7 @@ export class CloudClient {
       method: "POST",
       body: JSON.stringify(request),
     });
-    if (!request.dryRun) this.profileRoster = undefined;
+    if (!request.dryRun) this.forgetRoster();
     return response;
   }
 
@@ -456,7 +616,7 @@ export class CloudClient {
     return this.call(`/profiles/${encodeURIComponent(profileId)}/open`, {
       method: "POST",
       body: JSON.stringify(request),
-    });
+    }, { bodyTimeoutMs: SESSION_BODY_TIMEOUT_MS });
   }
 
   heartbeat(registrationId: string): Promise<OpenHeartbeatResponse> {
@@ -488,6 +648,14 @@ export class CloudClient {
       }
       throw error;
     }
+  }
+
+  /** Save the session of a profile that stays open. A service without live checkpoints answers 404. */
+  checkpointOpen(registrationId: string, request: CheckpointOpenRequest): Promise<CheckpointOpenResponse> {
+    return this.call(`/open-sessions/${encodeURIComponent(registrationId)}/checkpoint`, {
+      method: "PUT",
+      body: JSON.stringify(request),
+    });
   }
 
   abandon(registrationId: string): Promise<AbandonOpenResponse> {

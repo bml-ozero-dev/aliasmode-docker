@@ -1,4 +1,7 @@
 import { CloudApiError } from "./cloud-client.ts";
+import { syncFirefoxTimezone } from "./firefox-config.ts";
+import { lookupExitLocation } from "./geoip.ts";
+import { localeAfterProxyExit } from "./profile-locale.ts";
 import { buildProxyPreview, checkProfileProxies, replacementState, selectProxyProfiles, ProxyToolsError, type PlannedProxyReplacement, type ProxyInventoryProfile } from "./proxy-bulk.ts";
 import { normalizeProxySpec, proxyHostPort, proxyIdentityKey } from "./proxy.ts";
 import { runProxyReplacements } from "./proxy-replacements.ts";
@@ -48,6 +51,7 @@ export async function handleProxyToolsRequest(
       assertCurrent();
       if (cloud) {
         const result = await cloud.listProfileProxies(req.signal);
+        await Promise.all(result.profiles.map((p) => launcher.cacheCleanupSettled(p.id)));
         assertCurrent();
         return result.profiles.map((p) => ({
           id: p.id, name: p.name, group: p.group, version: p.version, permission: p.permission,
@@ -55,7 +59,9 @@ export async function handleProxyToolsRequest(
           running: p.activeOpens.length > 0 || launcher.profileDeletionBlocked(p.id),
         }));
       }
-      return store.listProfiles().map((p) => ({
+      const profiles = store.listProfiles();
+      await Promise.all(profiles.map((p) => launcher.cacheCleanupSettled(p.id)));
+      return profiles.map((p) => ({
         id: p.id, name: p.name, group: p.group, proxy: p.proxy, proxyError: p.proxyError,
         permission: "edit", running: launcher.profileDeletionBlocked(p.id),
       }));
@@ -151,8 +157,18 @@ export async function handleProxyToolsRequest(
                     if (!profile || proxyIdentityKey(profile.proxy) !== row.originalKey || profile.group !== row.view.group) {
                       Object.assign(row.view, { status: "skipped", code: "version_conflict" }); continue;
                     }
+                    await launcher.cacheCleanupSettled(id);
+                    if (launcher.profileDeletionBlocked(id)) { Object.assign(row.view, { status: "skipped", code: "profile_open" }); continue; }
+                    const exit = await lookupExitLocation(row.next!, options.timezoneFetch).catch(() => null);
+                    assertCurrent();
+                    profile = store.getProfile(id);
+                    if (!profile || proxyIdentityKey(profile.proxy) !== row.originalKey || profile.group !== row.view.group) {
+                      Object.assign(row.view, { status: "skipped", code: "version_conflict" }); continue;
+                    }
                     if (launcher.profileDeletionBlocked(id)) { Object.assign(row.view, { status: "skipped", code: "profile_open" }); continue; }
                     profile.proxy = row.next!; delete profile.proxyError;
+                    // A failed lookup keeps the saved timezone and language.
+                    if (exit) { profile.locale = localeAfterProxyExit(profile, exit); profile.timezone = exit.timezone; syncFirefoxTimezone(profile); }
                     store.upsertProfile(profile);
                     Object.assign(row.view, { status: "updated", code: undefined });
                   } catch { Object.assign(row.view, { status: "failed", code: "update_failed" }); }

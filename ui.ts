@@ -9,7 +9,7 @@
  * cookie values, or proxy credentials. Same rule the `inspect` command follows.
  */
 
-import type { Launcher } from "./launcher.ts";
+import { BrowserLaunchError, defaultSetCookies, launchIdentityChanged, type Launcher } from "./launcher.ts";
 import type { ProfileStore } from "./store.ts";
 import { profilePurpose, type ProfilePurpose } from './profile-purpose';
 import { SNAPSHOT_CAPTURE_WARNING } from "./session-status.ts";
@@ -22,6 +22,7 @@ import type {
   CloudBrowserCloseResult,
   CloudBrowserLifecycle,
 } from "./cloud-browser.ts";
+import type { StoreEventType } from "./contracts/cloud-v1.ts";
 import type { McpTunnelLifecycle } from "./mcp-tunnel.ts";
 import { normalizeCloudDiagnostics } from "./cloud-diagnostics.ts";
 import { CloudApiError, CloudRequestError } from "./cloud-client.ts";
@@ -32,20 +33,29 @@ import {
 } from "./cloud-profile-editor.ts";
 import type { PendingSyncRuntime } from "./pending-sync.ts";
 import type { StatePaths } from "./paths.ts";
-import type { FingerprintVerdict, Profile, CookieRecord, ProxySpec } from "./types.ts";
+import type { ChromiumRuntime, FingerprintVerdict, Profile, CookieRecord, ProxySpec } from "./types.ts";
 import { checkProxy as runProxyCheck, type ProxyCheckResult } from "./proxy-check.ts";
 import { handleProxyToolsRequest } from "./proxy-tools.ts";
 import { handleTrashRequest } from "./trash.ts";
 import { importInbox, importBuffers, prepareImportBuffers, ProfileImportError, type ImportOverrides } from "./inbox.ts";
-import { buildNewProfile, type NewProfileInput } from "./create.ts";
-import { attachTimezones, lookupExitTimezone, type FetchLike } from "./geoip.ts";
-import { parseUpdateFile, rowsToUpdates, serializeCsv, serializeAdsTxt, serializeXlsxRows, parseStrictProxy, parseStrictResolution, parseStrictPlatformOs, parseStrictTimezone, parseStrictCustomNo, decodeText } from "./parse.ts";
+import { hostChromiumRuntime, supportsChromium155Host } from "./aliasmode-chromium.ts";
+import { buildNewProfile, defaultProfileEngine, type NewProfileInput } from "./create.ts";
+import { waitForHostGpu } from "./host-gpu.ts";
+import { firefoxGraphicsRenderer } from "./firefox-config.ts";
+import { attachTimezones, lookupExitLocation, type ExitLocation, type FetchLike } from "./geoip.ts";
+import { localeAfterProxyExit, localeForCountry, localeForTimezone, normalizeProfileLocale } from "./profile-locale.ts";
+import { parseUpdateFile, rowsToUpdates, serializeCsv, serializeAdsTxt, serializeXlsxRows, parseStrictProxy, parseStrictResolution, parseStrictPlatformOs, parseStrictTimezone, parseStrictCustomNo, parseStrictCores, parseStrictSeed, decodeText, parseCookieText, cookiesForEngine } from "./parse.ts";
 import type { ProfileExport } from "./parse.ts";
 import { writeXlsx, readXlsx } from "./xlsx.ts";
 import { generateTotp } from "./totp.ts";
 import {
+  installAmoAddon,
   installExtension,
+  installFirefoxAddon,
   installWebStoreExtension,
+  isAmoSource,
+  isFirefoxAddonId,
+  parseAmoSlug,
   parseWebStoreExtensionId,
   removeExtensionFiles,
   type ExtensionFetch,
@@ -53,13 +63,18 @@ import {
 import { decodePortableProfile } from "./portable-profile.ts";
 import { isSafeProfileId, PROFILE_ID_ERROR } from "./profile-id.ts";
 import { normalizeProxySpec, proxyHostPort, proxyLegacyString, type ProxyInput } from "./proxy.ts";
-import { convertMobilePersonaToDesktop, isMobileUserAgent } from "./fingerprint.ts";
-import { syncFirefoxTimezone } from "./firefox-config.ts";
-import { addBrowserCookie } from "./session.ts";
-import { join, resolve } from "node:path";
-import { readdirSync, readFileSync } from "node:fs";
+import { convertMobilePersonaToDesktop, editedProfileHardware, hostPlatformOs, isMobileUserAgent } from "./fingerprint.ts";
+import { setFirefoxScreen, syncFirefoxTimezone } from "./firefox-config.ts";
+import { join, resolve, dirname } from "node:path";
+import { readdirSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { validAgentAuthorization } from "./agent-control.ts";
-import { ScriptError, type ScriptLibrary, type ScriptSupervisor } from "./scripts.ts";
+import { ScriptError, prefetchPythonFor, type ScriptLibrary, type ScriptSupervisor } from "./scripts.ts";
+import type { Scheduler } from "./scheduler.ts";
+import { AgentError, type AgentRunner } from "./agent-runner.ts";
+import type { PythonRuntime } from "./python-runtime.ts";
+import { runtimeDownloads } from "./runtime-download.ts";
+import { loadServices } from "./services-directory.ts";
+import { newIdentityErrorStatus, startNewIdentity } from "./new-identity.ts";
 
 /** Readiness metadata supplied by the desktop parent process. */
 export interface UiHealthMetadata {
@@ -75,6 +90,8 @@ export interface UiProfile {
   name: string;
   /** Browser family. Legacy profiles without a value are Chromium. */
   engine: "chromium" | "firefox";
+  /** Present only for the opt-in Chromium 155 beta. */
+  chromiumRuntime?: ChromiumRuntime;
   group: string;
   /** Account platform: "x.com", "telegram.org", or "" (none). */
   platform: string;
@@ -99,6 +116,10 @@ export interface UiProfile {
   /** Operator-chosen "custom NO.", or "" when the serial is used instead. */
   customNo: string;
   running: boolean;
+  /** The open browser runs with an older proxy or fingerprint than the saved one. */
+  restartPending?: boolean;
+  /** Cookies added while the profile was closed; the next start sets them. */
+  pendingCookieCount?: number;
   debugPort?: number;
   startedAt?: number;
   healthStatus?: AutomationHealthStatus;
@@ -142,12 +163,14 @@ export function listUiProfiles(store: ProfileStore): UiProfile[] {
   const temporary = new Set(store.listAgentTemporary());
   const launches = new Map(store.listLaunches().map((l) => [l.profileId, l]));
   const meta = store.listProfileMeta();
+  const pendingCookies = store.pendingCookieCounts();
   return store.listProfiles().map((p) => {
     const l = launches.get(p.id);
     return {
       id: p.id,
       name: p.name,
       engine: profileEngine(p),
+      ...(p.chromiumRuntime ? { chromiumRuntime: p.chromiumRuntime } : {}),
       group: p.group,
       platform: p.platform ?? "",
       tags: p.tags ?? [],
@@ -166,6 +189,8 @@ export function listUiProfiles(store: ProfileStore): UiProfile[] {
       customNo: p.customNo ?? "",
       mobilePersona: isMobileUserAgent(p.ua),
       running: !!l,
+      ...(l && launchIdentityChanged(p, l) ? { restartPending: true } : {}),
+      ...(pendingCookies.get(p.id) ? { pendingCookieCount: pendingCookies.get(p.id) } : {}),
       ...(profileEngine(p) === "chromium" ? { debugPort: l?.debugPort } : {}),
       startedAt: l?.startedAt,
       // null when nothing was imported to check this profile against.
@@ -186,6 +211,12 @@ async function readLatestDiagnose(reportsRoot = "reports"): Promise<unknown | nu
 }
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * Below 2 GB free Chromium gives sites no new storage and below 1 GB it evicts their data;
+ * Firefox evicts the least recently used sites when the disk runs low. 5 GB warns before that.
+ */
+export const LOW_DISK_SPACE_BYTES = 5 * 1024 ** 3;
 
 type CloudRestoreStage = "auth_refresh" | "cloud_status" | "lifecycle_resume";
 type CloudRestoreCategory = "network" | "service" | "authentication";
@@ -288,6 +319,13 @@ function cloudRestoreFailure(error: unknown, stage: CloudRestoreStage): CloudRes
   };
 }
 
+const STORE_EVENT_TYPES = new Set<unknown>(["entry_click", "store_view", "pay_click"] satisfies StoreEventType[]);
+
+/** A store placement slug such as `sidebar-cart`, or null. */
+function storeSrc(value: unknown): string | null {
+  return typeof value === "string" && /^[a-z0-9-]{1,64}$/.test(value) ? value : null;
+}
+
 function rejectUntrustedJsonMutation(req: Request): Response | null {
   if (!req.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {
     return Response.json({ ok: false, error: "application/json is required" }, { status: 415 });
@@ -316,12 +354,42 @@ function normalizeCookieDomain(value: unknown): string | null {
   }
 }
 
+/** One cookie from the Add cookie form, or the reason it is invalid. */
+function singleCookie(body: Record<string, unknown>): CookieRecord | string {
+  const name = body.name;
+  const value = body.value;
+  const domain = normalizeCookieDomain(body.domain);
+  const path = body.path === undefined ? "/" : body.path;
+  if (typeof name !== "string" || !name || /[\s\x00-\x1f\x7f;=]/.test(name)) return "cookie name is invalid";
+  if (typeof value !== "string" || /[\x00-\x1f\x7f;]/.test(value)) return "cookie value is invalid";
+  if (!domain) return "cookie domain is invalid";
+  if (typeof path !== "string" || !path.startsWith("/")) return "cookie path must start with /";
+  return {
+    name,
+    value,
+    domain,
+    path,
+    expires: Math.floor(Date.now() / 1_000) + 31_536_000,
+    secure: true,
+    sameSite: "Lax",
+  };
+}
+
 function cloudCloseResponse(result: CloudBrowserCloseResult): Response {
   if (!result.closed) {
     return Response.json(
       { ok: false, error: "browser teardown unconfirmed" },
       { status: 500 },
     );
+  }
+  // The dashboard shows its own translated notice for this case. A conflict keeps its message.
+  if (result.captureFailed && result.sync !== "conflict") {
+    return Response.json({
+      ok: true,
+      sync: result.sync,
+      captureFailed: true,
+      warning: "Browser closed, but its latest session could not be read. Cloud keeps the last saved copy, and this device saves the newer session to Cloud the next time you open the profile here.",
+    });
   }
   if (result.sync === "pending") {
     return Response.json({
@@ -342,6 +410,39 @@ function cloudCloseResponse(result: CloudBrowserCloseResult): Response {
 
 function noStoreJson(body: unknown, status = 200): Response {
   return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+// Shell UI language preference. localStorage cannot persist it: the desktop
+// shell serves the UI from a random loopback port each launch, and localStorage
+// is origin-scoped (http://127.0.0.1:PORT), so it is wiped on every restart.
+// Persist to <state-root>/shell.json instead. The value is a BCP47 language
+// tag validated by pattern only, so adding a locale never needs backend changes.
+const SHELL_LANGUAGE_PATTERN = /^[a-z]{2,3}(-[A-Za-z]{2,8})?$/;
+
+function shellLanguagePath(paths?: StatePaths): string | null {
+  if (!paths?.root) return null;
+  return join(paths.root, "shell.json");
+}
+
+/** The saved shell language, or null when the user never chose one (the UI then follows the system language). */
+export function readShellLanguage(paths?: StatePaths): string | null {
+  try {
+    const file = shellLanguagePath(paths);
+    if (!file) return null;
+    const raw = JSON.parse(readFileSync(file, "utf8")) as { language?: unknown };
+    if (typeof raw.language === "string" && SHELL_LANGUAGE_PATTERN.test(raw.language)) return raw.language;
+  } catch {
+    // Missing or corrupt file: nothing chosen yet.
+  }
+  return null;
+}
+
+export function writeShellLanguage(paths: StatePaths | undefined, language: string): void {
+  if (!SHELL_LANGUAGE_PATTERN.test(language)) throw new Error(`Invalid language tag: ${language}`);
+  const file = shellLanguagePath(paths);
+  if (!file) throw new Error("Shell language storage is unavailable");
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify({ language })}\n`, "utf8");
 }
 
 function proxyCheckView(result: ProxyCheckResult): ProxyCheckResult {
@@ -381,12 +482,26 @@ function appVersion(): Promise<string> {
  * what you can't see. Safe only because the dashboard is loopback-only (same
  * trust boundary as the `inspect` command).
  */
+/** The hardware a profile is set to report, for display. Engines choose what is absent. */
+function storedHardware(p: Profile): { gpu?: string; cores?: number } | undefined {
+  // The card the browser shows, which is Apple's for a macOS profile saved with another.
+  const gpu = p.firefox ? firefoxGraphicsRenderer(p) : undefined;
+  const cores = p.hardware?.cores ?? p.firefox?.config["navigator.hardwareConcurrency"];
+  const hardware = {
+    ...(typeof gpu === "string" && gpu ? { gpu } : {}),
+    ...(typeof cores === "number" ? { cores } : {}),
+  };
+  return Object.keys(hardware).length ? hardware : undefined;
+}
+
 function profileEditView(p: Profile) {
   const px = p.proxy;
   const proxy = px ? proxyLegacyString(px) : "";
   const conversion = isMobileUserAgent(p.ua) ? convertMobilePersonaToDesktop(p) : null;
   return {
-    id: p.id, name: p.name, engine: profileEngine(p), group: p.group, platform: p.platform ?? "",
+    id: p.id, name: p.name, engine: profileEngine(p), ...(p.chromiumRuntime ? { chromiumRuntime: p.chromiumRuntime } : {}),
+    ...(storedHardware(p) ? { hardware: storedHardware(p) } : {}),
+    group: p.group, platform: p.platform ?? "",
     proxyType: px?.type ?? "http", proxy,
     ...(p.proxyError ? { proxyError: p.proxyError } : {}),
     username: p.username, password: p.password,
@@ -397,6 +512,12 @@ function profileEditView(p: Profile) {
     customNo: p.customNo ?? "",
     platformOs: p.platformOs ?? "",
     timezone: p.timezone,
+    ...(p.timezoneManual ? { timezoneManual: true } : {}),
+    ...(p.blockMedia ? { blockMedia: true } : {}),
+    locale: p.locale ?? "",
+    ...(p.localeManual ? { localeManual: true } : {}),
+    cores: p.hardware ? String(p.hardware.cores) : "",
+    fingerprintSeed: String(p.fingerprintSeed),
     cookieCount: p.cookies.length, seeded: p.seeded,
     mobilePersona: !!conversion,
     ...(conversion ? {
@@ -409,11 +530,11 @@ function profileEditView(p: Profile) {
   };
 }
 
-function fingerprintChanges(p: Profile, set: Record<string, unknown>): boolean {
-  const screen = "resolution" in set ? parseStrictResolution(set.resolution) : null;
-  return !!(screen && (screen.width !== p.screenWidth || screen.height !== p.screenHeight)) ||
-    ("platformOs" in set && parseStrictPlatformOs(set.platformOs) !== (p.platformOs ?? "")) ||
-    ("timezone" in set && parseStrictTimezone(set.timezone) !== p.timezone);
+/** `{ restartRequired: true }` when the open browser runs with an older proxy or fingerprint than the saved one. */
+function restartRequired(store: ProfileStore, id: string): { restartRequired?: true } {
+  const launch = store.getLaunch(id);
+  const profile = launch ? store.getProfile(id) : null;
+  return profile && launchIdentityChanged(profile, launch) ? { restartRequired: true } : {};
 }
 
 /**
@@ -434,7 +555,7 @@ function applyEdits(p: Profile, set: Record<string, unknown>): boolean {
   if ("resolution" in set) {
     const r = parseStrictResolution(set.resolution);
     if (profileEngine(p) === "firefox" && (p.screenWidth !== r.width || p.screenHeight !== r.height)) {
-      throw new Error("Firefox screen settings cannot be changed");
+      setFirefoxScreen(p, r.width, r.height);
     }
     p.screenWidth = r.width;
     p.screenHeight = r.height;
@@ -446,9 +567,29 @@ function applyEdits(p: Profile, set: Record<string, unknown>): boolean {
     }
     p.platformOs = platformOs;
   }
+  if ("locale" in set) {
+    const locale = normalizeProfileLocale(set.locale);
+    // A typed language stays when the proxy changes. A blank one goes back to the default rule.
+    if (locale) { p.locale = locale; p.localeManual = true; }
+    else delete p.localeManual;
+  }
   if ("timezone" in set) {
     p.timezone = parseStrictTimezone(set.timezone);
+    // A typed timezone stays when the proxy changes and on every launch. A blank one follows the proxy.
+    if (p.timezone) p.timezoneManual = true;
+    else delete p.timezoneManual;
     syncFirefoxTimezone(p);
+  }
+  if ("blockMedia" in set) {
+    if (typeof set.blockMedia !== "boolean") throw new Error("blockMedia must be true or false");
+    if (set.blockMedia) p.blockMedia = true;
+    else delete p.blockMedia;
+  }
+  if ("fingerprintSeed" in set) p.fingerprintSeed = parseStrictSeed(set.fingerprintSeed);
+  if ("cores" in set) {
+    const hardware = editedProfileHardware(p, parseStrictCores(set.cores));
+    if (hardware) p.hardware = hardware;
+    else delete p.hardware;
   }
   if ("proxy" in set) {
     const nextProxy = parseStrictProxy(set.proxyType ?? p.proxy?.type ?? "http", set.proxy);
@@ -463,11 +604,7 @@ function applyEdits(p: Profile, set: Record<string, unknown>): boolean {
     delete p.proxyError;
   }
   if ("extensions" in set) {
-    const extensions = Array.isArray(set.extensions) ? set.extensions.map(String) : [];
-    if (profileEngine(p) === "firefox" && extensions.length > 0) {
-      throw new Error("Chrome extensions are unavailable for Firefox profiles");
-    }
-    p.extensions = extensions;
+    p.extensions = Array.isArray(set.extensions) ? set.extensions.map(String) : [];
   }
   if ("tags" in set) {
     p.tags = Array.isArray(set.tags)
@@ -489,7 +626,9 @@ function legalAcceptanceIsCurrent(legal: {
 }
 
 export interface UiRuntimeOptions {
-  scripts?: { library: ScriptLibrary; runner: ScriptSupervisor; nonce: string };
+  scripts?: { library: ScriptLibrary; runner: ScriptSupervisor; scheduler?: Scheduler; nonce: string; python?: PythonRuntime };
+  /** The in-app AI agent; desktop only, authorized like scripts. */
+  agent?: AgentRunner;
   appConfig?: AppConfigStore;
   paths?: StatePaths;
   defaultCloudUrl?: string;
@@ -499,10 +638,13 @@ export interface UiRuntimeOptions {
   cloudBrowser?: CloudBrowserLifecycle;
   mcpTunnel?: McpTunnelLifecycle;
   health?: UiHealthMetadata | null;
+  companyWorkspace?: boolean;
   timezoneFetch?: FetchLike;
   proxyCheck?: (proxy: ProxySpec) => Promise<ProxyCheckResult>;
   extensionFetch?: ExtensionFetch;
-  addCookie?: (ws: string, cookie: CookieRecord) => Promise<void>;
+  servicesFetch?: typeof fetch;
+  /** Sets cookies in an open browser. Defaults to Playwright's addCookies. */
+  setCookies?: (ws: string, cookies: CookieRecord[]) => Promise<void>;
   /** Mode whose runtimes were wired when this process started. */
   runtimeMode?: "unconfigured" | "local" | "cloud";
 }
@@ -541,6 +683,43 @@ export async function handleUiRequest(
       if (pathname === "/ui/api/scripts/stop" && req.method === "POST") {
         return noStoreJson({ ok: true, run: await scripts.runner.stop() });
       }
+      if (pathname === "/ui/api/scripts/schedules" || pathname.startsWith("/ui/api/scripts/schedules/") || pathname.startsWith("/ui/api/scripts/on-open/")) {
+        const scheduler = scripts.scheduler;
+        if (!scheduler) throw new ScriptError("Schedules are unavailable", 503);
+        if (pathname === "/ui/api/scripts/schedules") {
+          if (req.method === "GET") return noStoreJson({ ok: true, ...scheduler.list() });
+          if (req.method === "POST") return noStoreJson({ ok: true, job: scheduler.save(await req.json()) });
+        }
+        const jobMatch = pathname.match(/^\/ui\/api\/scripts\/schedules\/([^/]+)$/);
+        if (jobMatch) {
+          const id = decodeURIComponent(jobMatch[1]!);
+          if (req.method === "PUT") return noStoreJson({ ok: true, job: scheduler.save(await req.json(), id) });
+          if (req.method === "DELETE") {
+            scheduler.remove(id);
+            return noStoreJson({ ok: true });
+          }
+        }
+        const openMatch = pathname.match(/^\/ui\/api\/scripts\/on-open\/([^/]+)$/);
+        if (openMatch) {
+          const profileId = decodeURIComponent(openMatch[1]!);
+          if (req.method === "PUT") {
+            const body = await req.json();
+            if (typeof body?.scriptId !== "string") throw new ScriptError("Choose a script");
+            scheduler.setOnOpen(profileId, body.scriptId);
+            return noStoreJson({ ok: true });
+          }
+          if (req.method === "DELETE") {
+            scheduler.setOnOpen(profileId, null);
+            return noStoreJson({ ok: true });
+          }
+        }
+        return noStoreJson({ ok: false, error: "Unknown script operation" }, 404);
+      }
+      if (pathname === "/ui/api/scripts/python-runtime") {
+        // null: a source checkout runs Python scripts on python3 and downloads nothing.
+        if (req.method === "POST") scripts.python?.ensure().catch(() => {});
+        if (req.method === "GET" || req.method === "POST") return noStoreJson({ ok: true, python: scripts.python?.status() ?? null });
+      }
       if (pathname === "/ui/api/scripts/log" && req.method === "GET") {
         const params = new URL(req.url).searchParams;
         return noStoreJson({ ok: true, ...scripts.runner.log(params.get("runId") ?? "", Number(params.get("offset") ?? 0)) });
@@ -559,7 +738,11 @@ export async function handleUiRequest(
       if (publicMatch) {
         const id = decodeURIComponent(publicMatch[1]!);
         if (!publicMatch[2] && req.method === "GET") return noStoreJson({ ok: true, script: await scripts.library.viewPublished(id) });
-        if (publicMatch[2] && req.method === "POST") return noStoreJson({ ok: true, script: await scripts.library.importPublished(id) });
+        if (publicMatch[2] && req.method === "POST") {
+          const script = await scripts.library.importPublished(id);
+          prefetchPythonFor(scripts.python, [script]);
+          return noStoreJson({ ok: true, script });
+        }
       }
       const publicationMatch = pathname.match(/^\/ui\/api\/scripts\/([^/]+)\/publication$/);
       if (publicationMatch) {
@@ -570,9 +753,18 @@ export async function handleUiRequest(
           return noStoreJson({ ok: true, unpublished: true });
         }
       }
+      // Having or adding a Python script starts the Python runtime download in the background.
       if (pathname === "/ui/api/scripts") {
-        if (req.method === "GET") return noStoreJson({ ok: true, ...await scripts.library.info() });
-        if (req.method === "POST") return noStoreJson({ ok: true, script: await scripts.library.save(await req.json()) });
+        if (req.method === "GET") {
+          const info = await scripts.library.info();
+          prefetchPythonFor(scripts.python, info.scripts);
+          return noStoreJson({ ok: true, ...info });
+        }
+        if (req.method === "POST") {
+          const script = await scripts.library.save(await req.json());
+          prefetchPythonFor(scripts.python, [script]);
+          return noStoreJson({ ok: true, script });
+        }
       }
       const match = pathname.match(/^\/ui\/api\/scripts\/([^/]+)$/);
       if (match) {
@@ -580,7 +772,9 @@ export async function handleUiRequest(
         if (req.method === "GET") return noStoreJson({ ok: true, script: await scripts.library.get(id) });
         if (req.method === "PATCH") {
           const body = await req.json();
-          return noStoreJson({ ok: true, script: await scripts.library.save(body, id, body?.expectedRevision) });
+          const script = await scripts.library.save(body, id, body?.expectedRevision);
+          prefetchPythonFor(scripts.python, [script]);
+          return noStoreJson({ ok: true, script });
         }
         if (req.method === "DELETE") {
           const body = await req.json();
@@ -596,6 +790,63 @@ export async function handleUiRequest(
     }
   }
 
+  if (pathname === "/ui/api/agent" || pathname.startsWith("/ui/api/agent/")) {
+    const agent = options.agent;
+    if (!agent) return noStoreJson({ ok: false, error: "The agent is unavailable" }, 503);
+    // The desktop window holds the script capability; a source checkout has none and relies on loopback and same-origin.
+    if (options.scripts && !validAgentAuthorization(req.headers.get("authorization"), options.scripts.nonce)) {
+      return noStoreJson({ ok: false, error: "Agent authorization failed" }, 401);
+    }
+    const origin = req.headers.get("origin");
+    if (origin && origin !== new URL(req.url).origin) return noStoreJson({ ok: false, error: "Cross-origin requests are forbidden" }, 403);
+    if (req.method !== "GET") {
+      const rejected = rejectUntrustedJsonMutation(req);
+      if (rejected) return rejected;
+    }
+    try {
+      if (pathname === "/ui/api/agent" && req.method === "GET") {
+        return noStoreJson({ ok: true, settings: agent.settingsView(), conversations: agent.list() });
+      }
+      if (pathname === "/ui/api/agent/usage" && req.method === "GET") {
+        const cloud = options.cloudBrowser ? options.cloudConnection?.client : undefined;
+        if (!cloud) return noStoreJson({ ok: true, usage: null });
+        try {
+          return noStoreJson({ ok: true, usage: await cloud.aiUsage() });
+        } catch (error) {
+          // An older Cloud has no AI route yet.
+          if (error instanceof CloudApiError && error.status === 404) return noStoreJson({ ok: true, usage: null });
+          throw error;
+        }
+      }
+      if (pathname === "/ui/api/agent/settings" && req.method === "POST") {
+        return noStoreJson({ ok: true, settings: agent.saveSettings(await req.json()) });
+      }
+      if (pathname === "/ui/api/agent/conversations" && req.method === "POST") {
+        return noStoreJson({ ok: true, conversation: agent.start((await req.json())?.prompt) });
+      }
+      const match = pathname.match(/^\/ui\/api\/agent\/conversations\/([^/]+)(?:\/(messages|resume|stop))?$/);
+      if (match) {
+        const id = decodeURIComponent(match[1]!);
+        const action = match[2];
+        if (!action && req.method === "GET") return noStoreJson({ ok: true, conversation: agent.get(id) });
+        if (!action && req.method === "DELETE") {
+          await agent.remove(id);
+          return noStoreJson({ ok: true });
+        }
+        if (action === "messages" && req.method === "POST") {
+          return noStoreJson({ ok: true, conversation: agent.send(id, (await req.json())?.prompt) });
+        }
+        if (action === "resume" && req.method === "POST") return noStoreJson({ ok: true, conversation: agent.resume(id) });
+        if (action === "stop" && req.method === "POST") return noStoreJson({ ok: true, conversation: await agent.stop(id) });
+      }
+      return noStoreJson({ ok: false, error: "Unknown agent operation" }, 404);
+    } catch (error) {
+      const status = error instanceof AgentError || error instanceof CloudApiError ? error.status
+        : error instanceof CloudRequestError ? 502 : error instanceof SyntaxError || error instanceof URIError ? 400 : 500;
+      return noStoreJson({ ok: false, error: error instanceof SyntaxError ? "Invalid JSON request" : msg(error) }, status);
+    }
+  }
+
   // Dependency-free readiness probe for the Windows updater. Unlike the
   // profile roster it does not touch CDP, the process scanner, SQLite rows, or
   // the remote hub, so an upstream outage cannot masquerade as a failed update.
@@ -604,6 +855,12 @@ export async function handleUiRequest(
     return Response.json(options.health
       ? { ok: true, ...options.health, ...(logDir ? { logDir } : {}) }
       : { ok: true, version: await appVersion(), root: APPLICATION_ROOT, ...(logDir ? { logDir } : {}) });
+  }
+
+  // Warning only: under storage pressure both engines evict saved site data.
+  if (pathname === "/ui/api/disk-space" && req.method === "GET") {
+    const freeBytes = launcher.dataDriveFreeBytes();
+    return noStoreJson({ ok: true, freeBytes, low: freeBytes !== null && freeBytes < LOW_DISK_SPACE_BYTES });
   }
 
   if (pathname === "/ui/api/logs" && req.method === "GET") {
@@ -623,9 +880,45 @@ export async function handleUiRequest(
     const config = options.appConfig?.read() ?? { version: 1 as const, mode: "local" as const, localAnalytics: false };
     return Response.json({
       ...config,
+      ...(options.companyWorkspace ? { companyWorkspace: true } : {}),
       ...(remote ? { legacyRemote: true } : {}),
       ...(options.runtimeMode ? { restartRequired: config.mode !== options.runtimeMode } : {}),
+      ...(hostChromiumRuntime() ? { chromiumRuntime: hostChromiumRuntime() } : {}),
+      ...(!remote && supportsChromium155Host(process.platform, process.arch) ? { defaultChromiumRuntime: "aliasmode" } : {}),
+      ...(!remote ? { defaultEngine: defaultProfileEngine(), hostOs: hostPlatformOs() } : {}),
     });
+  }
+
+  if (pathname === "/ui/api/shell-language" && req.method === "GET") {
+    return noStoreJson({ language: readShellLanguage(options.paths) });
+  }
+
+  if (pathname === "/ui/api/shell-language" && req.method === "POST") {
+    const body = (await req.json().catch(() => ({}))) as { language?: unknown };
+    const language = typeof body.language === "string" && SHELL_LANGUAGE_PATTERN.test(body.language)
+      ? body.language
+      : "en-US";
+    try {
+      writeShellLanguage(options.paths, language);
+    } catch {
+      return noStoreJson({ ok: false, error: "Could not save language preference" }, 500);
+    }
+    return noStoreJson({ ok: true, language });
+  }
+
+  // The Services page asks for its list only when it opens.
+  if (pathname === "/ui/api/services" && req.method === "GET") {
+    return noStoreJson(await loadServices(options.servicesFetch));
+  }
+
+  if (pathname === "/ui/api/services/visibility" && req.method === "POST") {
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) return rejected;
+    if (!options.appConfig) return noStoreJson({ ok: false, error: "app configuration is unavailable" }, 503);
+    const body = (await req.json().catch(() => ({}))) as { hidden?: unknown };
+    if (typeof body.hidden !== "boolean") return noStoreJson({ ok: false, error: "hidden must be true or false" }, 400);
+    const config = options.appConfig.write({ ...options.appConfig.read(), servicesHidden: body.hidden });
+    return noStoreJson({ ok: true, hidden: config.servicesHidden === true });
   }
 
   if (pathname === "/ui/api/cloud-events" && req.method === "GET") {
@@ -633,6 +926,11 @@ export async function handleUiRequest(
       { events: normalizeCloudDiagnostics(options.cloudBrowser?.diagnostics?.() ?? []) },
       { headers: { "Cache-Control": "no-store" } },
     );
+  }
+
+  // Browser runtimes downloading now, so the dashboard can show their progress.
+  if (pathname === "/ui/api/runtime-downloads" && req.method === "GET") {
+    return noStoreJson({ downloads: runtimeDownloads() });
   }
 
   if (pathname === "/ui/api/proxy/check" && req.method === "POST") {
@@ -716,6 +1014,7 @@ export async function handleUiRequest(
       pathname === "/ui/api/cloud-auth/forget";
     const finishAccountExit = exitsAccount ? options.cloudAuth.beginExit() : undefined;
     const resumeScripts = exitsAccount ? options.scripts?.runner.pause() : undefined;
+    const resumeAgent = exitsAccount ? options.agent?.pause() : undefined;
     const authTransition = exitsAccount ? undefined : await options.cloudAuth.acquireTransition();
     const transitionCurrent = () => !authTransition || options.cloudAuth!.isTransitionCurrent(authTransition);
     try {
@@ -733,6 +1032,7 @@ export async function handleUiRequest(
         code?: unknown;
       };
       if (exitsAccount) await options.scripts?.runner.stop();
+      if (exitsAccount) await options.agent?.stopAll();
       if (pathname === "/ui/api/cloud-auth/signup") {
         if (typeof body.email !== "string" || typeof body.password !== "string") {
           return Response.json({ ok: false, error: "email and password are required" }, { status: 400 });
@@ -749,6 +1049,21 @@ export async function handleUiRequest(
           return Response.json({ ok: false, error: "email is required" }, { status: 400 });
         }
         await options.cloudAuth.resendSignUpConfirmation(body.email);
+        return Response.json({ ok: true });
+      }
+      if (pathname === "/ui/api/cloud-auth/verify-signup") {
+        if (typeof body.email !== "string" || !body.email || typeof body.code !== "string" || !/^\d{6}$/.test(body.code)) {
+          return Response.json({ ok: false, error: "Enter the 6-digit code from the email." }, { status: 400 });
+        }
+        try {
+          await options.cloudAuth.verifySignUpCode(body.email, body.code);
+        } catch (error) {
+          // Auth answers a wrong or expired code with 403 otp_expired.
+          if (error instanceof SupabaseAuthRequestError && error.failure.kind === "http" && (error.failure.status === 403 || error.failure.code === "otp_expired")) {
+            return Response.json({ ok: false, error: "The code is wrong or has expired.", code: "otp_invalid" }, { status: 400 });
+          }
+          throw error;
+        }
         return Response.json({ ok: true });
       }
       if (pathname === "/ui/api/cloud-auth/forgot-password") {
@@ -959,11 +1274,14 @@ export async function handleUiRequest(
       }
       return Response.json({ ok: false, error: "unknown Cloud auth action" }, { status: 404 });
     } catch (error) {
-      return Response.json({ ok: false, error: msg(error) }, { status: 400 });
+      // Auth error codes such as email_not_confirmed let the dashboard pick the next step.
+      const code = error instanceof SupabaseAuthRequestError && error.failure.kind === "http" ? error.failure.code : undefined;
+      return Response.json({ ok: false, error: msg(error), ...(code ? { code } : {}) }, { status: 400 });
     } finally {
       authTransition?.release();
       finishAccountExit?.();
       resumeScripts?.();
+      resumeAgent?.();
     }
   }
 
@@ -1038,7 +1356,10 @@ export async function handleUiRequest(
       const body = await req.json() as Record<string, unknown>;
       const action = String(body.action ?? "");
       if (action === "invite") return Response.json(await cloud.createInvitation(String(body.email ?? ""), body.role === "admin" ? "admin" : "member"));
-      if (action === "create-folder") return Response.json(await cloud.createFolder(String(body.name ?? "")));
+      if (action === "create-folder") return Response.json(await cloud.createFolder(String(body.name ?? ""), typeof body.parentName === "string" ? body.parentName : null));
+      if (action === "move-folder") return Response.json(await cloud.moveFolder(String(body.name ?? ""), typeof body.parentName === "string" ? body.parentName : null));
+      if (action === "profile-grant") return Response.json(await cloud.setProfileGrant(String(body.profileId ?? ""), String(body.accountId ?? ""), body.permission === "edit" ? "edit" : "view"));
+      if (action === "remove-profile-grant") return Response.json(await cloud.removeProfileGrant(String(body.profileId ?? ""), String(body.accountId ?? "")));
       if (action === "delete-folder") return Response.json(await cloud.deleteFolder(String(body.name ?? "")));
       if (action === "resend") return Response.json(await cloud.resendInvitation(String(body.id ?? "")));
       if (action === "revoke") return Response.json(await cloud.revokeInvitation(String(body.id ?? "")));
@@ -1053,6 +1374,114 @@ export async function handleUiRequest(
         ? error.status
         : error instanceof CloudRequestError ? 502 : 400;
       return Response.json({ ok: false, error: msg(error) }, { status });
+    }
+  }
+
+  if (pathname === "/ui/api/cloud-store" && (req.method === "GET" || req.method === "POST")) {
+    if (!options.cloudConnection) return noStoreJson({ ok: false, error: "AliasMode Cloud connection is unavailable" }, 503);
+    const cloud = options.cloudConnection.client;
+    try {
+      if (req.method === "GET") {
+        // Cloud bodies pass through unchanged. The catalog comes from NobleProxy and can be down
+        // (503 partner_unavailable); the wallet and the owned proxies still show without it.
+        const catalog = cloud.getProxyCatalog().then(
+          (value) => ({ catalog: value }),
+          () => ({ catalog: null }),
+        );
+        const [wallet, proxies] = await Promise.all([cloud.getWallet(), cloud.listPurchasedProxies()]);
+        return noStoreJson({ ok: true, available: true, wallet, proxies, ...await catalog });
+      }
+      const rejected = rejectUntrustedJsonMutation(req);
+      if (rejected) return rejected;
+      const body = await req.json() as Record<string, unknown>;
+      const text = (value: unknown) => typeof value === "string" && value ? value : null;
+      const count = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0 ? Number(value) : null;
+      if (body.action === "deposit") {
+        const amountCents = count(body.amountCents);
+        if (!amountCents || (body.method !== "card" && body.method !== "crypto")) return noStoreJson({ ok: false, error: "Enter an amount and a payment method" }, 400);
+        return noStoreJson(await cloud.createDeposit({ amountCents, method: body.method }));
+      }
+      if (body.action === "deposit-status") {
+        const depositId = text(body.depositId);
+        if (!depositId) return noStoreJson({ ok: false, error: "depositId is required" }, 400);
+        return noStoreJson(await cloud.getDeposit(depositId));
+      }
+      if (body.action === "purchase") {
+        const type = text(body.type), country = text(body.country), quantity = count(body.quantity), idempotencyKey = text(body.idempotencyKey);
+        if (!type || !country || !quantity || !idempotencyKey) return noStoreJson({ ok: false, error: "Choose a proxy type, country and quantity" }, 400);
+        const src = storeSrc(body.src);
+        try {
+          return noStoreJson(await cloud.purchaseProxies({ type, country, quantity, idempotencyKey, ...(src ? { src } : {}) }));
+        } catch (error) {
+          // A Cloud without `src` rejects the field before it charges anything: buy again without it, same key.
+          if (!src || !(error instanceof CloudApiError && error.code === "validation_failed")) throw error;
+          return noStoreJson(await cloud.purchaseProxies({ type, country, quantity, idempotencyKey }));
+        }
+      }
+      if (body.action === "store-events") {
+        // Only the type, the placement slug and the time go to Cloud.
+        const events = (Array.isArray(body.events) ? body.events : []).flatMap((event: any) => {
+          const src = storeSrc(event?.src);
+          return STORE_EVENT_TYPES.has(event?.type) && src && Number.isSafeInteger(event?.at) && event.at > 0
+            ? [{ type: event.type, src, at: event.at }] : [];
+        });
+        if (!events.length) return noStoreJson({ ok: false, error: "events are required" }, 400);
+        return noStoreJson(await cloud.postStoreEvents({ events }));
+      }
+      if (body.action === "auto-renew") {
+        const orderId = text(body.orderId);
+        if (!orderId || typeof body.enabled !== "boolean") return noStoreJson({ ok: false, error: "orderId and enabled are required" }, 400);
+        return noStoreJson(await cloud.setProxyAutoRenew(orderId, body.enabled));
+      }
+      if (body.action === "nobleproxy-handoff") return noStoreJson(await cloud.createNobleProxyHandoff());
+      return noStoreJson({ ok: false, error: "unknown Cloud store action" }, 400);
+    } catch (error) {
+      // An older Cloud has no wallet or store yet: the app keeps the outside offer link.
+      if (req.method === "GET" && error instanceof CloudApiError && error.status === 404) return noStoreJson({ ok: true, available: false });
+      const status = error instanceof CloudApiError
+        ? error.status
+        : error instanceof CloudRequestError ? 502 : 400;
+      return noStoreJson({ ok: false, error: msg(error), ...(error instanceof CloudApiError ? { code: error.code } : {}) }, status);
+    }
+  }
+
+  const supportProfileRoute = pathname === "/ui/api/cloud-support/profile" && req.method === "PATCH";
+  const supportMonthlyRoute = pathname === "/ui/api/cloud-support/monthly" && req.method === "DELETE";
+  if (supportProfileRoute || supportMonthlyRoute || (pathname === "/ui/api/cloud-support" && (req.method === "GET" || req.method === "POST"))) {
+    if (!options.cloudConnection) return noStoreJson({ ok: false, error: "AliasMode Cloud connection is unavailable" }, 503);
+    const cloud = options.cloudConnection.client;
+    try {
+      if (req.method === "GET") return noStoreJson({ ...await cloud.getSupport(), available: true });
+      const rejected = rejectUntrustedJsonMutation(req);
+      if (rejected) return rejected;
+      if (supportMonthlyRoute) return noStoreJson(await cloud.cancelSupportMonthly());
+      const body = await req.json() as Record<string, unknown>;
+      // Only the profile fields Cloud knows, with the right types, go on; Cloud checks their lengths and URLs.
+      const profile = {
+        ...(typeof body.displayName === "string" ? { displayName: body.displayName } : {}),
+        ...(typeof body.public === "boolean" ? { public: body.public } : {}),
+        ...(typeof body.telegram === "string" ? { telegram: body.telegram } : {}),
+        ...(typeof body.linkUrl === "string" ? { linkUrl: body.linkUrl } : {}),
+        ...(typeof body.logoUrl === "string" ? { logoUrl: body.logoUrl } : {}),
+      };
+      if (supportProfileRoute) {
+        const listing = body.directory as Record<string, unknown> | undefined;
+        const directory = listing && typeof listing.name === "string" && typeof listing.description === "string" && typeof listing.url === "string"
+          ? { directory: { name: listing.name, description: listing.description, url: listing.url } } : {};
+        return noStoreJson(await cloud.updateSupportProfile({ ...profile, ...directory }));
+      }
+      const amountCents = Number.isSafeInteger(body.amountCents) && Number(body.amountCents) >= 100 ? Number(body.amountCents) : null;
+      const method = body.method === "balance" || body.method === "card" || body.method === "crypto" ? body.method : null;
+      const source = storeSrc(body.source);
+      if (!amountCents || !method || !source) return noStoreJson({ ok: false, error: "Enter an amount, a payment method and a source" }, 400);
+      return noStoreJson(await cloud.createSupport({ amountCents, method, source, ...profile, ...(body.monthly === true ? { monthly: true } : {}) }));
+    } catch (error) {
+      // An older Cloud has no support yet: the app links to aliasmode.com/supporters/ instead.
+      if (req.method === "GET" && error instanceof CloudApiError && error.status === 404) return noStoreJson({ ok: true, available: false });
+      const status = error instanceof CloudApiError
+        ? error.status
+        : error instanceof CloudRequestError ? 502 : 400;
+      return noStoreJson({ ok: false, error: msg(error), ...(error instanceof CloudApiError ? { code: error.code } : {}) }, status);
     }
   }
 
@@ -1091,7 +1520,8 @@ export async function handleUiRequest(
     (pathname === "/ui/api/import/upload" && req.method === "POST") ||
     (pathname === "/ui/api/groups/rename" && req.method === "POST") ||
     (req.method === "POST" &&
-      /^\/ui\/api\/profiles\/[^/]+\/(open|close|clear-cache|raise|cookies|restore-session)$/.test(pathname));
+      /^\/ui\/api\/profiles\/[^/]+\/(open|close|clear-cache|raise|cookies|restore-session|check-fingerprint|new-identity)$/.test(pathname)) ||
+    (pathname === "/ui/api/profiles/cookies" && req.method === "POST");
   const cloudEditorRoute =
     (req.method === "GET" && /^\/ui\/api\/profiles\/[^/]+$/.test(pathname)) ||
     (req.method === "POST" && /^\/ui\/api\/profiles\/[^/]+\/update$/.test(pathname));
@@ -1143,7 +1573,7 @@ export async function handleUiRequest(
       // otherwise show "running" forever and hide the Open action. reconcileOrphans
       // probes active() per launch and drops dead rows (it never kills processes).
       await launcher.reconcileOrphans();
-      return Response.json({ profiles: listUiProfiles(store), healthSources: [], groups: store.listGroups() });
+      return Response.json({ profiles: listUiProfiles(store), healthSources: [], groups: store.listGroups(), folders: store.listFolders() });
     } catch (error) {
       // Bun renders an uncaught route exception as an HTML 500 page. The React
       // client then cannot expose the actual hub/reconciliation error and only
@@ -1159,23 +1589,24 @@ export async function handleUiRequest(
     // Create a new profile: unique id → unique seed → unique fingerprint/UA.
     try {
       const input = (await req.json()) as NewProfileInput;
+      if (remote && input.chromiumRuntime) throw new Error("AliasMode Chromium is unavailable in legacy Remote mode");
       if (remote) {
         const { id } = await remote.createProfile(input);
         return Response.json({ ok: true, id });
       }
+      await waitForHostGpu();
       const profile = buildNewProfile(input, (id) => !!store.getProfile(id));
       if (!options.cloudBrowser) store.applyGroupExtensionDefaults(profile, null, false);
-      // Cloud keeps its existing server-side identity flow. Local profiles only
-      // resolve proxy geography after the operator explicitly requests it.
-      if (options.cloudBrowser && profile.proxy) {
-        await attachTimezones([profile], options.timezoneFetch).catch(() => {});
+      // Best-effort: match the browser clock to the proxy's exit location. A
+      // failed lookup keeps the host timezone.
+      if (profile.proxy) {
+        await attachTimezones([profile], options.timezoneFetch, true).catch(() => {});
         syncFirefoxTimezone(profile);
       }
-      if (options.cloudBrowser) {
-        return Response.json({ ok: true, ...await options.cloudBrowser.create(profile) });
-      }
-      store.upsertProfile(profile);
-      return Response.json({ ok: true, id: profile.id });
+      const created = options.cloudBrowser ? await options.cloudBrowser.create(profile) : undefined;
+      if (!created) store.upsertProfile(profile);
+      launcher.prefetchFirefoxFontPacks?.([profile]);
+      return Response.json({ ok: true, ...(created ?? { id: profile.id }) });
     } catch (e) {
       return Response.json({ ok: false, error: msg(e) }, { status: 400 });
     }
@@ -1227,6 +1658,7 @@ export async function handleUiRequest(
               if (!current()) continue;
               const profile = summaries.get(id);
               if (!profile || profile.trashedAt !== null || profile.permission !== "edit" || !isSafeProfileId(id)) continue;
+              await launcher.cacheCleanupSettled(id);
               if (profile.activeOpens.length || launcher.profileDeletionBlocked(id)) { outcomes[index] = "locked"; continue; }
               try {
                 await cloud.trashProfile(id, { expectedVersion: profile.version });
@@ -1252,6 +1684,7 @@ export async function handleUiRequest(
       // Standalone deletion never closes a browser implicitly. Preflight the
       // full selection before mutation so a mixed open/closed batch is atomic.
       const existing = ids.filter((id) => store.getProfile(id));
+      await Promise.all(existing.map((id) => launcher.cacheCleanupSettled(id)));
       const locked = existing.filter((id) => launcher.profileDeletionBlocked(id));
       if (locked.length > 0) {
         return Response.json({
@@ -1271,12 +1704,30 @@ export async function handleUiRequest(
     }
   }
 
+  const newIdentity = pathname.match(/^\/ui\/api\/profiles\/([^/]+)\/new-identity$/);
+  if (newIdentity && req.method === "POST") {
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) return rejected;
+    try {
+      const result = await startNewIdentity({
+        launcher, store, remote,
+        cloudBrowser: options.cloudBrowser,
+        cloudClient: options.cloudConnection?.client,
+        scriptBusy: (id) => options.scripts?.runner.usesProfile(id) ?? false,
+      }, decodeURIComponent(newIdentity[1]!));
+      return Response.json({ ok: true, ...result });
+    } catch (error) {
+      return Response.json({ ok: false, error: msg(error) }, { status: newIdentityErrorStatus(error) });
+    }
+  }
+
   if (pathname === "/ui/api/import" && req.method === "POST") {
     // In remote mode the local inbox isn't the source of truth — importing there
     // would write to the local launch-cache, never reaching the hub roster.
     if (remote) return Response.json({ ok: false, error: "remote mode: import via the hub (upload in the dashboard)" }, { status: 400 });
     try {
       const r = await importInbox(store, options.paths?.inbox);
+      launcher.prefetchFirefoxFontPacks?.(store.listProfiles());
       return Response.json({ ok: true, ...r });
     } catch (e) {
       return Response.json({ ok: false, error: msg(e) }, { status: 500 });
@@ -1296,8 +1747,9 @@ export async function handleUiRequest(
       }
       if (uploads.length === 0) return Response.json({ ok: false, error: "no files uploaded" }, { status: 400 });
       if (options.cloudBrowser) {
-        const prepared = await prepareImportBuffers(uploads, console.log, override);
+        const prepared = await prepareImportBuffers(uploads, console.log, override, undefined, options.timezoneFetch);
         await options.cloudBrowser.importProfiles(override.group!, prepared.imports.map(({ profile, sessionBundle }) => ({ ...profile, sessionBundle })));
+        launcher.prefetchFirefoxFontPacks?.(prepared.imports.map(({ profile }) => profile));
         return Response.json({ ok: true, ...prepared.result });
       }
       if (remote) {
@@ -1310,7 +1762,9 @@ export async function handleUiRequest(
         }
         return Response.json({ ok: true, ...result });
       }
-      return Response.json({ ok: true, ...await importBuffers(store, uploads, console.log, override) });
+      const imported = await importBuffers(store, uploads, console.log, override, undefined, options.timezoneFetch);
+      launcher.prefetchFirefoxFontPacks?.(store.listProfiles());
+      return Response.json({ ok: true, ...imported });
     } catch (error) {
       const status = error instanceof ProfileImportError
         ? error.status
@@ -1504,6 +1958,8 @@ export async function handleUiRequest(
       const errors: Array<{ id: string; error: string }> = [];
       const pending = new Map<string, Profile>();
       const cloudPending = new Map<string, Record<string, string>>();
+      const proxyChanged = new Set<string>();
+      const applied: Array<{ id: string; set: Record<string, string> }> = [];
       for (const [, value] of form) {
         if (!(value instanceof File)) continue;
         const bytes = new Uint8Array(await value.arrayBuffer());
@@ -1530,9 +1986,10 @@ export async function handleUiRequest(
           if (!p) { notFound.push(u.id); continue; }
           try {
             const previousGroup = p.group;
-            applyEdits(p, u.set);
+            if (applyEdits(p, u.set)) proxyChanged.add(u.id);
             store.applyGroupExtensionDefaults(p, previousGroup, "extensions" in u.set);
             pending.set(u.id, p);
+            applied.push(u);
           } catch (error) {
             errors.push({ id: u.id, error: msg(error) });
           }
@@ -1561,12 +2018,38 @@ export async function handleUiRequest(
         }
         return Response.json({ ok: errors.length === 0, updated, skipped, notFound, errors });
       }
-      const liveIds = [...pending.keys()].filter((id) => !!store.getLaunch(id));
-      if (liveIds.length > 0) {
-        return Response.json(
-          { ok: false, error: `profile(s) ${liveIds.join(", ")} are currently open; no profiles were changed` },
-          { status: 409 },
-        );
+      // Open profiles change too. Their browsers keep the identity they launched with until the next start.
+      // A new proxy gets its exit timezone and language. A failed lookup keeps the saved ones.
+      const located = [...proxyChanged]
+        .map((id) => pending.get(id))
+        .filter((profile): profile is Profile => !!profile?.proxy && !profile.timezoneManual)
+        .map((profile) => ({ id: profile.id, proxy: profile.proxy!, exit: null as ExitLocation | null }));
+      if (located.length > 0) {
+        let next = 0;
+        await Promise.all(Array.from({ length: Math.min(16, located.length) }, async () => {
+          while (next < located.length) {
+            const item = located[next++]!;
+            item.exit = await lookupExitLocation(item.proxy, options.timezoneFetch);
+          }
+        }));
+        // Apply the rows again to current copies, so changes saved during the lookups are kept.
+        pending.clear();
+        for (const { id, set } of applied) {
+          const p = pending.get(id) ?? store.getProfile(id);
+          if (!p) continue;
+          const previousGroup = p.group;
+          applyEdits(p, set);
+          store.applyGroupExtensionDefaults(p, previousGroup, "extensions" in set);
+          pending.set(id, p);
+        }
+        for (const { id, exit } of located) {
+          const p = pending.get(id);
+          if (p && exit) {
+            p.locale = localeAfterProxyExit(p, exit);
+            p.timezone = exit.timezone;
+            syncFirefoxTimezone(p);
+          }
+        }
       }
       store.upsertProfiles([...pending.values()]);
       updated = pending.size;
@@ -1579,12 +2062,12 @@ export async function handleUiRequest(
   if (pathname === "/ui/api/groups/create" && req.method === "POST") {
     if (remote) return Response.json({ ok: false, error: "remote mode: not supported" }, { status: 400 });
     try {
-      const body = (await req.json()) as { name?: unknown };
+      const body = (await req.json()) as { name?: unknown; parentName?: unknown };
       const name = String(body.name ?? "").trim();
       if (!name) return Response.json({ ok: false, error: "group name required" }, { status: 400 });
       if (name === "all") return Response.json({ ok: false, error: "group name is reserved" }, { status: 400 });
-      store.registerGroup(name);
-      return Response.json({ ok: true, name });
+      const folder = store.createGroup(name, typeof body.parentName === "string" ? body.parentName : null);
+      return Response.json({ ok: true, name: folder.name, folder });
     } catch (e) {
       return Response.json({ ok: false, error: msg(e) }, { status: 500 });
     }
@@ -1600,9 +2083,27 @@ export async function handleUiRequest(
         const renamed = await options.cloudConnection!.client.renameFolder(from, to);
         return Response.json({ ok: true, moved: 0, folder: renamed.folder });
       }
-      return Response.json({ ok: true, moved: store.renameGroup(from, to) });
+      const source = store.listFolders().find((folder) => folder.name === from);
+      const moved = store.renameGroup(from, to);
+      const name = source?.parentName ? `${source.parentName}/${to}` : to;
+      return Response.json({ ok: true, moved, folder: store.listFolders().find((folder) => folder.name === name) });
     } catch (e) {
       return Response.json({ ok: false, error: msg(e) }, { status: 500 });
+    }
+  }
+
+  if (pathname === "/ui/api/groups/move" && req.method === "POST") {
+    if (remote) return Response.json({ ok: false, error: "remote mode: not supported" }, { status: 400 });
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) return rejected;
+    try {
+      const body = await req.json() as { name?: unknown; parentName?: unknown };
+      if (typeof body.name !== "string" || (body.parentName !== null && typeof body.parentName !== "string")) {
+        return Response.json({ ok: false, error: "name and parentName are required" }, { status: 400 });
+      }
+      return Response.json({ ok: true, folder: store.moveGroup(body.name, body.parentName) });
+    } catch (error) {
+      return Response.json({ ok: false, error: msg(error) }, { status: 400 });
     }
   }
 
@@ -1663,7 +2164,10 @@ export async function handleUiRequest(
 
   // --- Extensions registry (upload / list / delete) ---
   if (pathname === "/ui/api/extensions" && req.method === "GET") {
-    return Response.json({ ok: true, extensions: store.listExtensions().map((e) => ({ id: e.id, name: e.name })) });
+    return Response.json({
+      ok: true,
+      extensions: store.listExtensions().map((e) => ({ id: e.id, name: e.name, engine: isFirefoxAddonId(e.id) ? "firefox" : "chromium" })),
+    });
   }
 
   if (pathname === "/ui/api/extensions/web-store" && req.method === "POST") {
@@ -1675,11 +2179,12 @@ export async function handleUiRequest(
     try {
       const body = (await req.json()) as { source?: unknown };
       source = String(body.source ?? "").trim();
-      id = parseWebStoreExtensionId(source);
+      id = isAmoSource(source) ? "" : parseWebStoreExtensionId(source);
+      if (!id) parseAmoSlug(source);
     } catch (error) {
       return Response.json({ ok: false, error: msg(error) }, { status: 400 });
     }
-    const existing = store.getExtension(id);
+    const existing = id ? store.getExtension(id) : null;
     if (existing) {
       return Response.json({
         ok: true,
@@ -1688,11 +2193,12 @@ export async function handleUiRequest(
       });
     }
     try {
-      const installed = await installWebStoreExtension(
-        source,
-        options.paths?.extensions,
-        options.extensionFetch,
-      );
+      // An addons.mozilla.org link names a slug; its add-on ID is known only after the lookup.
+      const installed = id
+        ? await installWebStoreExtension(source, options.paths?.extensions, options.extensionFetch)
+        : await installAmoAddon(source, options.paths?.extensions, options.extensionFetch);
+      const alreadyInstalled = !id && !!store.getExtension(installed.id);
+      id = installed.id;
       try {
         store.addExtension({ id, name: installed.name, loadDir: installed.loadDir });
       } catch (error) {
@@ -1702,7 +2208,7 @@ export async function handleUiRequest(
       return Response.json({
         ok: true,
         installed: { id, name: installed.name },
-        alreadyInstalled: false,
+        alreadyInstalled,
       });
     } catch (error) {
       return Response.json({ ok: false, error: msg(error) }, { status: 500 });
@@ -1710,16 +2216,23 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/extensions/upload" && req.method === "POST") {
+    // A page on another site can post a form here without a preflight; an add-on names its own ID.
+    const origin = req.headers.get("origin");
+    if (origin && origin !== new URL(req.url).origin) {
+      return Response.json({ ok: false, error: "cross-origin requests are forbidden" }, { status: 403 });
+    }
     if (remote) return Response.json({ ok: false, error: "remote mode: not supported" }, { status: 400 });
     try {
       const form = await req.formData();
       const installed: Array<{ id: string; name: string }> = [];
       for (const [, value] of form) {
         if (!(value instanceof File)) continue;
-        const id = "ext" + crypto.randomUUID().replace(/-/g, "").slice(0, 12);
         const bytes = new Uint8Array(await value.arrayBuffer());
-        const fallback = value.name.replace(/\.(zip|crx)$/i, "");
-        const { loadDir, name } = await installExtension(bytes, id, fallback, options.paths?.extensions);
+        const fallback = value.name.replace(/\.(zip|crx|xpi)$/i, "");
+        const chromeId = "ext" + crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+        const { id, loadDir, name } = /\.xpi$/i.test(value.name)
+          ? await installFirefoxAddon(bytes, fallback, options.paths?.extensions)
+          : { id: chromeId, ...await installExtension(bytes, chromeId, fallback, options.paths?.extensions) };
         store.addExtension({ id, name, loadDir });
         installed.push({ id, name });
       }
@@ -1756,6 +2269,8 @@ export async function handleUiRequest(
 
   // Bulk assign / unassign one extension across many selected profiles.
   if (pathname === "/ui/api/profiles/extensions" && req.method === "POST") {
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) return rejected;
     if (remote) return Response.json({ ok: false, error: "remote mode: not supported" }, { status: 400 });
     try {
       const body = (await req.json()) as { ids?: unknown; extensionId?: unknown; op?: unknown };
@@ -1763,19 +2278,12 @@ export async function handleUiRequest(
       const extId = String(body.extensionId ?? "").trim();
       const add = body.op !== "remove";
       if (!ids.length || !extId) return Response.json({ ok: false, error: "ids and extensionId required" }, { status: 400 });
-      const firefoxIds = ids.filter((id) => profileEngine(store.getProfile(id)) === "firefox");
-      if (firefoxIds.length > 0) {
-        return Response.json({ ok: false, error: "Chrome extensions are unavailable for Firefox profiles" }, { status: 400 });
-      }
       if (add && !store.getExtension(extId)) return Response.json({ ok: false, error: "unknown extension" }, { status: 404 });
-      const liveIds = [...new Set(ids.filter((id) => !!store.getLaunch(id)))];
-      if (liveIds.length > 0) {
-        return Response.json(
-          { ok: false, error: `profile(s) ${liveIds.join(", ")} are currently open; no extension assignments were changed` },
-          { status: 409 },
-        );
-      }
-      return Response.json({ ok: true, updated: store.assignExtension(ids, extId, add) });
+      // A Chrome extension goes only to Chromium profiles and a Firefox add-on only to Firefox profiles.
+      const engine = isFirefoxAddonId(extId) ? "firefox" : "chromium";
+      const targets = add ? ids.filter((id) => profileEngine(store.getProfile(id)) === engine) : ids;
+      // An open browser loads the change at its next start.
+      return Response.json({ ok: true, updated: store.assignExtension(targets, extId, add) });
     } catch (e) {
       return Response.json({ ok: false, error: msg(e) }, { status: 500 });
     }
@@ -1794,44 +2302,31 @@ export async function handleUiRequest(
       const profile = store.getProfile(id);
       if (!profile) return Response.json({ ok: false, error: "no such profile" }, { status: 404 });
       if (profile.proxyError) return Response.json({ ok: false, error: "Fix or remove the invalid proxy before setting the timezone." }, { status: 400 });
-      if (store.getLaunch(id)) {
-        return Response.json({ ok: false, error: "close the browser before editing fingerprint settings" }, { status: 409 });
-      }
-      const timezone = await lookupExitTimezone(profile.proxy, options.timezoneFetch);
-      if (!timezone) return Response.json({ ok: false, error: "Could not determine the connection timezone. The saved timezone is unchanged." }, { status: 502 });
+      const location = await lookupExitLocation(profile.proxy, options.timezoneFetch);
+      if (!location) return Response.json({ ok: false, error: "Could not determine the connection timezone. The saved timezone is unchanged." }, { status: 502 });
       const current = store.getProfile(id);
       if (!current || current.proxyError || JSON.stringify(current.proxy) !== JSON.stringify(profile.proxy)) {
         return Response.json({ ok: false, error: "Profile connection changed. Reopen Edit and try again." }, { status: 409 });
       }
-      if (store.getLaunch(id)) {
-        return Response.json({ ok: false, error: "close the browser before editing fingerprint settings" }, { status: 409 });
-      }
-      current.timezone = timezone;
+      current.timezone = location.timezone;
+      delete current.timezoneManual;
+      delete current.localeManual;
+      current.locale = localeForCountry(location.country) ?? localeForTimezone(location.timezone);
       syncFirefoxTimezone(current);
       store.upsertProfile(current);
-      return Response.json({ ok: true, timezone });
+      return Response.json({ ok: true, timezone: current.timezone, locale: current.locale, ...restartRequired(store, id) });
     } catch (error) {
       return Response.json({ ok: false, error: msg(error) }, { status: 500 });
     }
   }
 
+  // Add cookies to one profile (/profiles/<id>/cookies) or to the selected ones (/profiles/cookies).
+  // An open browser gets them now. A closed profile keeps them and its next start sets them before
+  // the first page opens: a Local profile in its pending list, a Cloud profile in its Cloud session.
   const cookieRoute = pathname.match(/^\/ui\/api\/profiles\/([^/]+)\/cookies$/);
-  if (cookieRoute && req.method === "POST") {
+  if ((cookieRoute || pathname === "/ui/api/profiles/cookies") && req.method === "POST") {
     const rejected = rejectUntrustedJsonMutation(req);
     if (rejected) return rejected;
-
-    let id: string;
-    try {
-      id = decodeURIComponent(cookieRoute[1]!);
-    } catch {
-      return Response.json({ ok: false, error: PROFILE_ID_ERROR }, { status: 400 });
-    }
-    if (!isSafeProfileId(id)) {
-      return Response.json({ ok: false, error: PROFILE_ID_ERROR }, { status: 400 });
-    }
-    if (profileEngine(store.getProfile(id)) === "firefox") {
-      return Response.json({ ok: false, error: "adding cookies to an open Firefox profile is unavailable" }, { status: 400 });
-    }
 
     let body: Record<string, unknown>;
     try {
@@ -1841,24 +2336,120 @@ export async function handleUiRequest(
     } catch {
       return Response.json({ ok: false, error: "invalid cookie request" }, { status: 400 });
     }
+    let ids: string[];
+    try {
+      ids = cookieRoute ? [decodeURIComponent(cookieRoute[1]!)] : Array.isArray(body.ids) ? [...new Set(body.ids.map(String))] : [];
+    } catch {
+      return Response.json({ ok: false, error: PROFILE_ID_ERROR }, { status: 400 });
+    }
+    if (!ids.length) return Response.json({ ok: false, error: "no profiles selected" }, { status: 400 });
+    if (!ids.every(isSafeProfileId)) return Response.json({ ok: false, error: PROFILE_ID_ERROR }, { status: 400 });
 
-    const name = body.name;
-    const value = body.value;
-    const domain = normalizeCookieDomain(body.domain);
-    const path = body.path === undefined ? "/" : body.path;
-    if (typeof name !== "string" || !name || /[\s\x00-\x1f\x7f;=]/.test(name)) {
-      return Response.json({ ok: false, error: "cookie name is invalid" }, { status: 400 });
-    }
-    if (typeof value !== "string" || /[\x00-\x1f\x7f;]/.test(value)) {
-      return Response.json({ ok: false, error: "cookie value is invalid" }, { status: 400 });
-    }
-    if (!domain) {
-      return Response.json({ ok: false, error: "cookie domain is invalid" }, { status: 400 });
-    }
-    if (typeof path !== "string" || !path.startsWith("/")) {
-      return Response.json({ ok: false, error: "cookie path must start with /" }, { status: 400 });
+    let cookies: CookieRecord[];
+    if (typeof body.text === "string") {
+      try {
+        cookies = parseCookieText(body.text);
+      } catch (error) {
+        return Response.json({ ok: false, error: msg(error) }, { status: 400 });
+      }
+    } else {
+      const cookie = singleCookie(body);
+      if (typeof cookie === "string") return Response.json({ ok: false, error: cookie }, { status: 400 });
+      cookies = [cookie];
     }
 
+    const setCookies = options.setCookies ?? defaultSetCookies;
+    let live = 0;
+    let nextStart = 0;
+    const errors: Array<{ id: string; error: string; status: number }> = [];
+    for (const id of ids) {
+      try {
+        const launch = store.getLaunch(id);
+        if (launch) {
+          if (!await launcher.certifiedActive(id).catch(() => false) || !store.getLaunch(id)?.ws) {
+            errors.push({ id, error: "profile browser is not open", status: 409 });
+            continue;
+          }
+          const engine = launch.engine === "firefox" || profileEngine(store.getProfile(id)) === "firefox" ? "firefox" : "chromium";
+          try {
+            await setCookies(store.getLaunch(id)!.ws, cookiesForEngine(cookies, engine));
+          } catch {
+            // The worker error can quote the cookie value.
+            errors.push({ id, error: "cookie could not be added", status: 500 });
+            continue;
+          }
+          live++;
+        } else if (options.cloudBrowser) {
+          if (!options.cloudConnection) {
+            errors.push({ id, error: "AliasMode Cloud connection is unavailable", status: 503 });
+            continue;
+          }
+          // A newer session this device still has to upload would be replaced by the Cloud copy.
+          if (options.cloudBrowser.sessionSettled?.(id) === false) {
+            errors.push({ id, error: "This device has a newer session of this profile that is not in Cloud yet. Open the profile once, then add the cookies.", status: 409 });
+            continue;
+          }
+          await new CloudProfileEditor(options.cloudConnection.client, store, options.timezoneFetch).addSessionCookies(id, cookies);
+          nextStart++;
+        } else if (remote) {
+          errors.push({ id, error: "profile browser is not open", status: 409 });
+        } else {
+          if (!store.getProfile(id)) {
+            errors.push({ id, error: "no such profile", status: 404 });
+            continue;
+          }
+          store.addPendingCookies(id, cookies);
+          nextStart++;
+        }
+      } catch (error) {
+        errors.push({ id, error: msg(error), status: options.cloudBrowser ? cloudProfileEditorErrorStatus(error) : 500 });
+      }
+    }
+    if (cookieRoute) {
+      const error = errors[0];
+      if (error) return Response.json({ ok: false, error: error.error }, { status: error.status });
+      return Response.json(live ? { ok: true, applied: "now", count: cookies.length } : { ok: true, applied: "next-start", count: cookies.length });
+    }
+    return Response.json({
+      ok: errors.length === 0, count: cookies.length, live, nextStart,
+      errors: errors.map(({ id, error }) => ({ id, error })),
+    });
+  }
+
+  // Cookies a closed Local profile sets at its next start: list them (domain and name only) or remove them.
+  const pendingCookieRoute = pathname.match(/^\/ui\/api\/profiles\/([^/]+)\/pending-cookies(\/clear)?$/);
+  if (pendingCookieRoute && (pendingCookieRoute[2] ? req.method === "POST" : req.method === "GET")) {
+    if (req.method === "POST") {
+      const rejected = rejectUntrustedJsonMutation(req);
+      if (rejected) return rejected;
+    }
+    let id: string;
+    try {
+      id = decodeURIComponent(pendingCookieRoute[1]!);
+    } catch {
+      return Response.json({ ok: false, error: PROFILE_ID_ERROR }, { status: 400 });
+    }
+    if (!isSafeProfileId(id)) return Response.json({ ok: false, error: PROFILE_ID_ERROR }, { status: 400 });
+    if (!store.getProfile(id)) return Response.json({ ok: false, error: "no such profile" }, { status: 404 });
+    const pending = store.getPendingCookies(id);
+    if (pendingCookieRoute[2]) {
+      store.clearPendingCookies(id, pending);
+      return Response.json({ ok: true, removed: pending.length });
+    }
+    return noStoreJson({ ok: true, cookies: pending.map(({ domain, name }) => ({ domain, name })) });
+  }
+
+  // Open the AliasMode fingerprint test in a new tab of a running profile. Only these pages can be opened.
+  const fingerprintCheck = pathname.match(/^\/ui\/api\/profiles\/([^/]+)\/check-fingerprint$/);
+  if (fingerprintCheck && req.method === "POST") {
+    const id = decodeURIComponent(fingerprintCheck[1]!);
+    const body = await req.json().catch(() => ({})) as { page?: unknown };
+    const pages: Record<string, string> = {
+      en: "https://aliasmode.com/check/",
+      ru: "https://aliasmode.com/ru/fingerprint-test/",
+      "zh-cn": "https://aliasmode.com/zh-cn/fingerprint-test/",
+    };
+    const url = pages[typeof body.page === "string" ? body.page : "en"] ?? pages.en!;
     if (!await launcher.certifiedActive(id).catch(() => false)) {
       return Response.json({ ok: false, error: "profile browser is not open" }, { status: 409 });
     }
@@ -1866,21 +2457,11 @@ export async function handleUiRequest(
     if (!launch?.ws) {
       return Response.json({ ok: false, error: "profile browser is not open" }, { status: 409 });
     }
-
-    const cookie: CookieRecord = {
-      name,
-      value,
-      domain,
-      path,
-      expires: Math.floor(Date.now() / 1_000) + 31_536_000,
-      secure: true,
-      sameSite: "Lax",
-    };
     try {
-      await (options.addCookie ?? addBrowserCookie)(launch.ws, cookie);
+      await launcher.navigate(launch.ws, [url], false);
       return Response.json({ ok: true });
-    } catch {
-      return Response.json({ ok: false, error: "cookie could not be added" }, { status: 500 });
+    } catch (e) {
+      return Response.json({ ok: false, error: msg(e) }, { status: 500 });
     }
   }
 
@@ -1890,12 +2471,7 @@ export async function handleUiRequest(
     // Raising the window is a purely LOCAL operation (the browser runs on this operator in both
     // modes; bringToFront uses the local launch record + CDP), so it works in remote mode too.
     try {
-      const id = decodeURIComponent(raise[1]!);
-      if (profileEngine(store.getProfile(id)) === "firefox") {
-        return Response.json({ ok: false, error: "bringing a Firefox profile to the front is unavailable" }, { status: 400 });
-      }
-      await launcher.bringToFront(id);
-      return Response.json({ ok: true });
+      return Response.json({ ok: true, ...await launcher.bringToFront(decodeURIComponent(raise[1]!)) });
     } catch (e) {
       return Response.json({ ok: false, error: msg(e) }, { status: 500 });
     }
@@ -1986,12 +2562,11 @@ export async function handleUiRequest(
           // one here would only survive until the next open erased it. Ignore
           // it, like the closed-profile Cloud editor does.
           delete set.customNo;
-          if (fingerprintChanges(live, set)) {
-            return Response.json({ ok: false, error: "close the browser before editing fingerprint settings" }, { status: 409 });
-          }
-          const liveProxyChanged = applyEdits(live, set);
+          // The open browser keeps its launch identity; a changed proxy or fingerprint applies at its next start.
+          const liveProxyChanged = applyEdits(live, set) && !live.timezoneManual;
           if (liveProxyChanged && live.proxy && !("timezone" in set)) {
-            await attachTimezones([live], options.timezoneFetch).catch(() => {});
+            const location = await lookupExitLocation(live.proxy, options.timezoneFetch);
+            if (location) { live.locale = localeAfterProxyExit(live, location); live.timezone = location.timezone; }
             syncFirefoxTimezone(live);
           } else if (liveProxyChanged && !("timezone" in set)) {
             live.timezone = "";
@@ -2004,7 +2579,7 @@ export async function handleUiRequest(
               { status: 409 },
             );
           }
-          return Response.json({ ok: true });
+          return Response.json({ ok: true, ...restartRequired(store, id) });
         }
         if (body.expectedVersion === undefined) {
           // The dialog was opened against a running profile that has since
@@ -2024,21 +2599,34 @@ export async function handleUiRequest(
       }
       const body = (await req.json()) as { set?: unknown };
       const set = body.set && typeof body.set === "object" ? (body.set as Record<string, unknown>) : {};
-      // Account details can be edited live; fingerprint changes require a closed browser.
-      const p = remote ? await remote.getProfile(id).catch(() => null) : store.getProfile(id);
+      // Every field saves now, also while the browser is open. That browser keeps the identity it
+      // launched with; a changed proxy or fingerprint applies at its next start.
+      let p = remote ? await remote.getProfile(id).catch(() => null) : store.getProfile(id);
       if (!p) return Response.json({ ok: false, error: "no such profile" }, { status: 404 });
-      if (!remote && store.getLaunch(id) && fingerprintChanges(p, set)) {
-        return Response.json({ ok: false, error: "close the browser before editing fingerprint settings" }, { status: 409 });
+      let previousGroup = p.group;
+      const proxyChanged = applyEdits(p, set);
+      // A new proxy gets its exit timezone and language, like a Cloud edit. A failed lookup keeps the saved ones.
+      if (!remote && proxyChanged && p.proxy && !("timezone" in set) && !p.timezoneManual) {
+        const location = await lookupExitLocation(p.proxy, options.timezoneFetch);
+        // Apply the edit to the current copy, so changes saved during the lookup are kept.
+        p = store.getProfile(id);
+        if (!p) return Response.json({ ok: false, error: "no such profile" }, { status: 404 });
+        previousGroup = p.group;
+        applyEdits(p, set);
+        if (location) {
+          p.locale = localeAfterProxyExit(p, location);
+          p.timezone = location.timezone;
+          syncFirefoxTimezone(p);
+        }
       }
-      const previousGroup = p.group;
-      applyEdits(p, set);
       if (!remote) store.applyGroupExtensionDefaults(p, previousGroup, "extensions" in set);
       if (remote) await remote.saveProfile(p);
       else {
         store.upsertProfile(p);
         if ("timezone" in set) store.setTimezone(id, p.timezone);
+        if ("cores" in set) store.setHardware(id, p.hardware);
       }
-      return Response.json({ ok: true });
+      return Response.json({ ok: true, ...(remote ? {} : restartRequired(store, id)) });
     } catch (e) {
       return Response.json(
         { ok: false, error: msg(e) },
@@ -2106,6 +2694,7 @@ export async function handleUiRequest(
       try {
         if (action[2] === "open") {
           const result = await options.cloudBrowser.open(id);
+          if (result.ok) options.scripts?.scheduler?.enqueueOpen(id);
           return result.ok
             ? openResponse(store.getProfile(id), result)
             : Response.json({ ok: false, error: result.error ?? "open failed" }, { status: 500 });
@@ -2126,7 +2715,10 @@ export async function handleUiRequest(
             ? await remote.getProfile(id).catch(() => null)
             : null;
           const r = await remote.open(id, [], force);
-          if (r.ok) return openResponse(profile, r);
+          if (r.ok) {
+            options.scripts?.scheduler?.enqueueOpen(id);
+            return openResponse(profile, r);
+          }
           return Response.json(
             { ok: false, error: r.lockedBy ? `in use by ${r.lockedBy}` : (r.error ?? "open failed"), lockedBy: r.lockedBy },
             { status: r.lockedBy ? 409 : 500 },
@@ -2147,6 +2739,7 @@ export async function handleUiRequest(
     try {
       if (action[2] === "open") {
         const r = await launcher.start(id);
+        options.scripts?.scheduler?.enqueueOpen(id);
         return openResponse(profile, r);
       }
       if (action[2] === "close") {
@@ -2160,7 +2753,8 @@ export async function handleUiRequest(
       const r = await launcher.clearCache(id);
       return Response.json({ ok: true, cleared: r.cleared });
     } catch (e) {
-      return Response.json({ ok: false, error: msg(e) }, { status: 500 });
+      // A preflight refusal says what happened and what to do instead of its bare code.
+      return Response.json({ ok: false, error: e instanceof BrowserLaunchError && e.guidance ? e.guidance : msg(e) }, { status: 500 });
     }
   }
 

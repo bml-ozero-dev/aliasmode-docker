@@ -27,6 +27,9 @@ function log(message: string) {
   appendFileSync(logFile, line); process.stdout.write(line);
 }
 const settings = JSON.parse(readFileSync(join(paths.root, "runtime-config.json"), "utf8"));
+const runtimePins = process.env.ACCOUNT_BROWSER_RUNTIME_PINS
+  ? JSON.parse(readFileSync(process.env.ACCOUNT_BROWSER_RUNTIME_PINS, "utf8"))
+  : {};
 const basicPrivacy = loadBasicPrivacy(join(paths.root, "basic-privacy.json"));
 const store = new ProfileStore(paths.database);
 const appConfig = new AppConfigStore(paths.config);
@@ -41,12 +44,15 @@ process.once("exit", () => {
 await shadowsocks.startAll();
 await mihomo.start();
 const sharedLibrary = new SharedBrowserLibrary(paths.root, store);
-const autofill = new AutofillBridge(store);
+const autofill = new AutofillBridge(store, undefined, true);
 autofill.listen();
-const launcher = new Launcher({ store, sharedLibrary, autofill, basicPrivacy, dataRoot: paths.profiles,
-  binaryPath: settings.browserPath, expectedBinarySha256: settings.browserSha256,
+const launcher = new Launcher({ localService: true, store, sharedLibrary, autofill, basicPrivacy, dataRoot: paths.profiles,
+  binaryPath: settings.browserPath, expectedBinarySha256: settings.browserSha256 ?? runtimePins.chromeSha256,
+  firefoxBinaryPath: settings.firefoxBinaryPath ?? runtimePins.firefox?.path,
+  expectedFirefoxBinarySha256: settings.firefoxBinarySha256 ?? runtimePins.firefox?.sha256,
   nativeSchedulingProfiles: settings.nativeSchedulingProfiles,
-  baseArgs: [`--aliasmode-launcher-pid=${process.pid}`], log });
+  baseArgs: [`--aliasmode-launcher-pid=${process.pid}`,
+    ...(process.platform === "linux" && process.getuid?.() === 0 ? ["--no-sandbox"] : [])], log });
 await launcher.reconcileOrphans();
 await launcher.certifySurvivors();
 const wpsSync = await makeWpsSyncRuntime({ root: paths.root, store, launcher, log, sharedLibrary });
@@ -76,7 +82,7 @@ async function shutdown() {
 const existingLocalRoutes = localRoutes({ store, launcher, paths, admission, nonce, shadowsocks, mihomo, shutdown: () => void shutdown() });
 const listenHost = process.env.LOCAL_SERVICE_HOST || settings.host || "0.0.0.0";
 const server = serveDashboard({ launcher, store, paths, port: settings.port,
-  hostname: listenHost, appConfig, lifecycleAdmission: admission, agentNonce: nonce,
+  hostname: listenHost, appConfig, companyWorkspace: true, lifecycleAdmission: admission, agentNonce: nonce,
   health: { version: ALIASMODE_VERSION, root: paths.root, instance }, log,
   extraRequest: async req => await wpsSync.request(req) ?? await existingLocalRoutes(req) });
 managed = new ManagedDesktopRuntime({

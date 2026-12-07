@@ -2,7 +2,6 @@ import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { capturePrivateFingerprint } from "./privacy-probe.mjs";
 
 export const VERSION = 1;
 export const MAX_BYTES = 16 * 1024 * 1024;
@@ -13,6 +12,10 @@ const ERROR_MESSAGES = {
   timeout: "Playwright operation timed out",
   runtime_unavailable: "Playwright runtime is unavailable",
 };
+// Playwright emulates focus in every tab it attaches to, so the user's open tabs would read
+// document.hasFocus() as true and get focus and blur events each time a helper connects.
+// The patched Playwright leaves focus alone while this is false.
+globalThis[Symbol.for("aliasmode.playwrightFocusEmulation")] = false;
 
 async function readStdin() {
   const chunks = [];
@@ -50,6 +53,24 @@ function sessionError(operation, outcome = "failed") {
 async function sessionStep(operation, run) {
   try { return await run(); }
   catch (error) { if (error?.details) throw error; throw sessionError(operation); }
+}
+
+// The 240 s worker limit leaves room for the connect (30 s), the origin reads and the cookies.
+const ORIGIN_READ_TIMEOUT_MS = 20_000;
+const ORIGINS_BUDGET_MS = 120_000;
+
+/** Settle with `promise`, or reject after `timeoutMs` and call `onTimeout`; the late promise is ignored. */
+async function within(promise, timeoutMs, onTimeout) {
+  promise.catch(() => {});
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => { onTimeout(); reject(new Error("timed out")); }, Math.max(1, timeoutMs));
+      }),
+    ]);
+  } finally { if (timer) clearTimeout(timer); }
 }
 
 async function closeWithin(close, timeoutMs = 5_000) {
@@ -152,6 +173,10 @@ function canonicalWebOrigin(value) {
   }
 }
 
+// AliasMode Chromium 155 exits when a document from a route loads on a Chrome Web Store origin, as
+// the storage reads and restores below do. The Web Store keeps no login, so its storage is skipped.
+const WEB_STORE_ORIGINS = new Set(["https://chromewebstore.google.com", "https://chrome.google.com"]);
+
 function canonicalUserPageUrl(value) {
   if (typeof value !== "string") return undefined;
   try {
@@ -222,6 +247,18 @@ function localStorageHasTelegramAuth(entries) {
       return Object.entries(account).some(([name, value]) => /^dc[1-5]_auth_key$/i.test(name) && typeof value === "string" && value.length > 0);
     } catch { return false; }
   });
+}
+
+/** passcodeDatabasePresent for records already read over CDP. */
+function indexedDBHasTelegramAuth(databases) {
+  return databases.some((database) => (telegramRule(database.name)?.presence ?? []).some((presence) => presence.stores.some((storeName) => {
+    const keys = (database.stores.find((store) => store.name === storeName)?.records ?? [])
+      .filter((record) => record.valueEncoded !== undefined || (record.value !== undefined && record.value !== null))
+      .map((record) => String(record.key));
+    if (presence.allKeys?.every((key) => keys.includes(key))) return true;
+    const matcher = presence.anyKeyPattern && new RegExp(presence.anyKeyPattern, presence.caseInsensitive ? "i" : "");
+    return !!matcher && keys.some((key) => matcher.test(key));
+  })));
 }
 
 async function passcodeDatabasePresent(page) {
@@ -334,6 +371,41 @@ function capturedWebOriginStorage(origin, storage) {
   return normalizeWebOriginStorage(origin, storage);
 }
 
+function readOwnLocalStorage(expectedOrigin) {
+  const currentOrigin = globalThis.location.origin;
+  if (currentOrigin !== expectedOrigin) return { origin: currentOrigin };
+  return {
+    origin: currentOrigin,
+    localStorage: Object.keys(globalThis.localStorage).map((name) => ({ name, value: globalThis.localStorage.getItem(name) })),
+  };
+}
+
+// A Chromium page reads its storage in an isolated world, so the site's own scripts never see
+// automation code run in their page, as they would with page.evaluate during every checkpoint.
+async function readLiveLocalStorage(context, page, origin, isFirefox) {
+  if (!isFirefox && typeof context.newCDPSession === "function") {
+    let cdp;
+    try {
+      cdp = await context.newCDPSession(page);
+      const { frameTree } = await cdp.send("Page.getFrameTree");
+      const { executionContextId } = await cdp.send("Page.createIsolatedWorld", {
+        frameId: frameTree.frame.id,
+        worldName: "aliasmode-session-capture",
+      });
+      const { result, exceptionDetails } = await cdp.send("Runtime.evaluate", {
+        expression: `(${readOwnLocalStorage})(${JSON.stringify(origin)})`,
+        contextId: executionContextId,
+        returnByValue: true,
+      });
+      if (!exceptionDetails && result?.value) return result.value;
+    } catch {
+    } finally {
+      await cdp?.detach().catch(() => {});
+    }
+  }
+  return page.evaluate(readOwnLocalStorage, origin);
+}
+
 async function captureLiveOrigin(context, origin, isFirefox = false) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const page = context.pages().find((candidate) => {
@@ -347,31 +419,7 @@ async function captureLiveOrigin(context, origin, isFirefox = false) {
     });
     if (!page) return null;
     try {
-      let live;
-      if (isFirefox) {
-        live = await page.evaluate((expectedOrigin) => {
-        const currentOrigin = globalThis.location.origin;
-        if (currentOrigin !== expectedOrigin) return { origin: currentOrigin };
-        return {
-          origin: currentOrigin,
-          localStorage: Object.keys(globalThis.localStorage).map((name) => ({ name, value: globalThis.localStorage.getItem(name) })),
-        };
-        }, origin);
-      } else {
-        const cdp = await context.newCDPSession(page);
-        try {
-          // Read stored entries, not enumerable properties added by page scripts.
-          const response = await cdp.send("DOMStorage.getDOMStorageItems", {
-            storageId: { securityOrigin: origin, isLocalStorage: true },
-          });
-          live = {
-            origin: canonicalWebOrigin(new URL(page.url()).origin),
-            localStorage: response.entries.map(([name, value]) => ({ name, value })),
-          };
-        } finally {
-          await cdp.detach().catch(() => {});
-        }
-      }
+      const live = await readLiveLocalStorage(context, page, origin, isFirefox);
       if (live?.origin !== origin) continue;
       let storage = { localStorage: live.localStorage };
       if (origin === TELEGRAM_ORIGIN) {
@@ -487,7 +535,6 @@ async function collectTelegramIndexedDB(cdp, origin) {
           securityOrigin: origin,
           databaseName: name,
           objectStoreName: store.name,
-          indexName: "",
           skipCount,
           pageSize: 1_000,
         });
@@ -646,7 +693,9 @@ async function createReadOnlyStorageReader(browser, context) {
           storageId: { securityOrigin: origin, isLocalStorage: true },
         });
         const localStorage = (response.entries ?? []).map(([name, value]) => ({ name, value }));
-        const indexedDB = origin === TELEGRAM_ORIGIN ? await collectTelegramIndexedDB(cdp, origin) : [];
+        const collected = origin === TELEGRAM_ORIGIN ? await collectTelegramIndexedDB(cdp, origin) : [];
+        // As for a live Telegram page: a normal A/K login is in localStorage; only a passcode login needs IndexedDB.
+        const indexedDB = localStorageHasTelegramAuth(localStorage) && !indexedDBHasTelegramAuth(collected) ? [] : collected;
         return { localStorage, ...(indexedDB.length ? { indexedDB } : {}) };
       } finally {
         await context.unroute(url, handler).catch(() => {});
@@ -701,7 +750,13 @@ function registerNativeOrigins(context, origins) {
 
 export async function captureSession(browser, payload, options = {}) {
   const context = contextOf(browser);
-  const tabs = context.pages().map((page) => canonicalUserPageUrl(page.url())).filter(Boolean);
+  const pages = context.pages();
+  const shown = await shownPageUrls(context, pages, !!options.nativeStorage);
+  // No window is not an intentional empty tab list (a live blank page is). A browser can outlive
+  // its last window: Firefox and Chromium both do on macOS.
+  const tabs = pages.length === 0
+    ? undefined
+    : pages.map((page) => canonicalUserPageUrl(shown.get(page))).filter(Boolean);
   const seed = payload.captureSeed;
   if (seed !== undefined && (!seed || typeof seed !== "object" || Array.isArray(seed)
     || !Array.isArray(seed.origins)
@@ -712,9 +767,9 @@ export async function captureSession(browser, payload, options = {}) {
 
   const origins = new Set(seed?.origins ?? []);
   let telegramClient = seed?.telegramClient;
-  for (const page of context.pages()) {
+  for (const page of pages) {
     try {
-      const pageUrl = canonicalUserPageUrl(page.url());
+      const pageUrl = canonicalUserPageUrl(shown.get(page));
       if (!pageUrl) continue;
       const url = new URL(pageUrl);
       const origin = canonicalWebOrigin(url.origin);
@@ -728,28 +783,46 @@ export async function captureSession(browser, payload, options = {}) {
   }
 
   if (options.nativeStorage) registerNativeOrigins(context, origins);
+  // One hidden page reads every closed origin. A failed start fails each later read at once.
   let reader;
+  const readOrigin = async (origin) => {
+    const live = await captureLiveOrigin(context, origin, !!options.nativeStorage);
+    // Without a live tab, an open-tab capture leaves the origin to the caller's saved copy.
+    if (live || seed?.openTabsOnly) return live;
+    if (!options.nativeStorage) {
+      reader ??= createReadOnlyStorageReader(browser, context);
+      return (await reader).read(origin);
+    }
+    // Closed-origin storage cannot change until that origin loads again, which clears its cache entry.
+    let storage = options.storageCache?.get(origin);
+    if (storage) return storage;
+    storage = await nativeOriginStorage(context, origin);
+    if (!storage) throw sessionError("origin_storage");
+    if (!hasOriginPage(context, origin)) options.storageCache?.set(origin, storage);
+    return storage;
+  };
   try {
     const byOrigin = new Map();
+    const unreadable = [];
+    const deadline = Date.now() + ORIGINS_BUDGET_MS;
+    const readTimeoutMs = options.originReadTimeoutMs ?? ORIGIN_READ_TIMEOUT_MS;
+    let stalled = false;
     for (const origin of [...origins].sort()) {
-      let storage = await captureLiveOrigin(context, origin, !!options.nativeStorage);
-      if (!storage) {
-        if (options.nativeStorage) {
-          // Firefox reads a closed origin through a visible temporary window. Storage
-          // cannot change until that origin loads again, which clears its cache entry.
-          storage = options.storageCache?.get(origin);
-          if (!storage) {
-            storage = await sessionStep("origin_storage", () => nativeOriginStorage(context, origin));
-            if (!storage) throw sessionError("origin_storage");
-            if (!hasOriginPage(context, origin)) options.storageCache?.set(origin, storage);
-          }
-        } else {
-          reader ??= await sessionStep("hidden_target", () => createReadOnlyStorageReader(browser, context));
-          storage = await sessionStep("origin_storage", () => reader.read(origin));
-        }
+      if (WEB_STORE_ORIGINS.has(origin)) continue;
+      // A site that the browser refuses to open as a page (for example one that an extension
+      // blocks), a storage or IndexedDB read that throws, or a tab that hangs must not stop the
+      // capture: the caller keeps the storage that it saved for this origin before, and the cookies
+      // below are still read. After a hang no further read starts, so two reads never overlap.
+      let storage;
+      try {
+        if (stalled || Date.now() >= deadline) throw new Error("origin reads are out of time");
+        storage = await within(readOrigin(origin), Math.min(readTimeoutMs, deadline - Date.now()), () => { stalled = true; });
+        if (storage) storage = capturedWebOriginStorage(origin, storage);
+      } catch {
+        unreadable.push(origin);
+        continue;
       }
-      const captured = await sessionStep("validation", () => capturedWebOriginStorage(origin, storage));
-      if (captured) byOrigin.set(origin, captured);
+      if (storage) byOrigin.set(origin, storage);
     }
 
     const cookies = await sessionStep("cookies", async () => typeof context.cookies === "function"
@@ -770,37 +843,78 @@ export async function captureSession(browser, payload, options = {}) {
       origins: [...byOrigin.values()],
       tabs,
       ...(telegramClient ? { telegramClient } : {}),
+      ...(unreadable.length ? { unreadableOrigins: unreadable } : {}),
     });
   } finally {
-    await reader?.close();
+    if (reader) await closeWithin(() => reader.then((opened) => opened.close(), () => {}));
   }
+}
+
+// Loads a document in a page with no new entry in the Back history of its window.
+async function replaceDocument(page, target, timeout) {
+  await Promise.all([
+    page.waitForURL(target, { waitUntil: "domcontentloaded", timeout }),
+    page.evaluate((next) => { globalThis.location.replace(next); }, target).catch(() => {}),
+  ]);
 }
 
 function isInternalNewTabUrl(url) {
   return INTERNAL_NEW_TAB_URLS.has(url) || url === "about:newtab" || url === "about:home";
 }
 
-async function navigatePages(context, urls, replacePages = false) {
+// Chromium shows the search engine's own new tab page (https://duckduckgo.com/chrome_newtab) as
+// chrome://newtab/, but Playwright reports the web address, so that page counted as a site tab.
+// The CDP target keeps the address that the tab shows. Firefox has no CDP.
+async function shownPageUrl(context, page, isFirefox) {
+  let url = "";
+  let cdp;
+  try {
+    url = page.url();
+    if (isFirefox || !/^https:/.test(url)) return url;
+    cdp = await context.newCDPSession(page);
+    const shown = (await cdp.send("Target.getTargetInfo"))?.targetInfo?.url;
+    return isInternalNewTabUrl(shown) ? shown : url;
+  } catch {
+    return url;
+  } finally {
+    await cdp?.detach().catch(() => {});
+  }
+}
+
+async function shownPageUrls(context, pages, isFirefox) {
+  return new Map(await Promise.all(pages.map(async (page) => [page, await shownPageUrl(context, page, isFirefox)])));
+}
+
+// In Firefox a new page from Playwright is a new window. A page can open a tab in its own window,
+// and "noopener" leaves that tab with no link to the page.
+async function openTabBeside(context, page) {
+  const opened = context.waitForEvent("page", { timeout: 5_000 });
+  try {
+    await page.evaluate(() => { globalThis.open("about:blank", "_blank", "noopener"); });
+    return await opened;
+  } catch {
+    opened.catch(() => {});
+    return undefined;
+  }
+}
+
+async function navigatePages(context, urls, replacePages = false, tabsInOneWindow = false) {
   const targets = (Array.isArray(urls) ? urls : []).map(canonicalUserPageUrl).filter(Boolean);
   const existing = [...context.pages()];
-  const existingUserPage = existing.some((page) => {
-    try { return canonicalUserPageUrl(page.url()) !== undefined; } catch { return false; }
-  });
-  let blank = existing.find((page) => {
-    try { return page.url() === "about:blank"; } catch { return false; }
-  }) || existing.find((page) => {
-    try { return isInternalNewTabUrl(page.url()); } catch { return false; }
-  }) || existing.find((page) => {
-    try { return page.url() === UNGOOGLED_FIRST_RUN_URL; } catch { return false; }
-  });
+  // Only Firefox opens the tabs in one window.
+  const shown = await shownPageUrls(context, existing, tabsInOneWindow);
+  const urlOf = (page) => shown.get(page) ?? "";
+  const existingUserPage = existing.some((page) => canonicalUserPageUrl(urlOf(page)) !== undefined);
+  let blank = existing.find((page) => urlOf(page) === "about:blank")
+    || existing.find((page) => isInternalNewTabUrl(urlOf(page)))
+    || existing.find((page) => urlOf(page) === UNGOOGLED_FIRST_RUN_URL);
   if (!replacePages && existingUserPage) blank = undefined;
   let firstError;
 
   if (replacePages) {
     if (!blank) blank = await context.newPage();
     for (const page of existing) {
-      let url = "";
-      try { url = page.url(); } catch {}
+      const url = urlOf(page);
       const disposable = canonicalUserPageUrl(url) !== undefined
         || (url === UNGOOGLED_FIRST_RUN_URL && page !== blank)
         || (isInternalNewTabUrl(url) && page !== blank)
@@ -810,9 +924,7 @@ async function navigatePages(context, urls, replacePages = false) {
     }
   } else {
     for (const page of existing) {
-      let url = "";
-      try { url = page.url(); } catch {}
-      if (url !== UNGOOGLED_FIRST_RUN_URL) continue;
+      if (urlOf(page) !== UNGOOGLED_FIRST_RUN_URL) continue;
       if (page === blank && !existingUserPage) {
         if (targets.length > 0) continue;
         try {
@@ -826,14 +938,36 @@ async function navigatePages(context, urls, replacePages = false) {
     }
   }
 
+  // The tabs open in the window of the empty page, before that page gets its own address. Each
+  // tab opens from the tab before it, because Firefox puts a new tab directly after its opener.
+  // With no empty page, the first tab opens beside an open user page and the open pages stay.
+  const tabs = [];
+  if (tabsInOneWindow) {
+    let opener = blank ?? existing.findLast((page) => canonicalUserPageUrl(urlOf(page)) !== undefined);
+    for (let index = blank ? 1 : 0; opener && index < targets.length; index++) {
+      tabs[index] = await openTabBeside(context, opener);
+      opener = tabs[index] ?? opener;
+    }
+  }
+  const pages = [];
   for (let index = 0; index < targets.length; index++) {
     try {
-      const page = index === 0 && blank ? blank : await context.newPage();
-      await page.goto(targets[index], { waitUntil: "domcontentloaded", timeout: 30_000 });
+      pages[index] = index === 0 && blank ? blank : tabs[index] ?? await context.newPage();
     } catch (error) {
       firstError ??= error;
     }
   }
+  // The tabs exist in their order; they load at the same time, so an open waits for its slowest
+  // page through the proxy, not for the sum of all pages.
+  const loads = pages.map(async (page, index) => {
+    try {
+      await page.goto(targets[index], { waitUntil: "domcontentloaded", timeout: 30_000 });
+    } catch (error) {
+      return error;
+    }
+  });
+  for (const error of await Promise.all(loads)) if (error) firstError ??= error;
+  if (tabs.some(Boolean)) await (blank ?? pages[0])?.bringToFront?.().catch(() => {});
   if (firstError) throw firstError;
 }
 
@@ -841,20 +975,38 @@ export async function restoreSession(browser, context, payload, options = {}) {
   let bundle;
   try { bundle = JSON.parse(payload.bundle); } catch { throw sessionError("invalid_bundle"); }
   const origins = Array.isArray(bundle.origins)
-    ? bundle.origins.map((target) => normalizeWebOriginStorage(target?.origin, target)).filter(Boolean)
+    ? bundle.origins.map((target) => normalizeWebOriginStorage(target?.origin, target))
+      .filter((target) => target && !WEB_STORE_ORIGINS.has(target.origin))
     : [];
   const cookies = Array.isArray(bundle.cookies) ? bundle.cookies : [];
   if (!cookies.length && !origins.length && !(payload.urls || []).length && !payload.replacePages && !payload.authoritative) return null;
   const storageSource = origins.some((target) => target.indexedDB?.length)
     ? await sessionStep("origin_storage", storageScriptSource)
     : undefined;
+  // In Firefox a new page is a new window. One page then serves all origins: the empty first
+  // window when there is one.
+  let shared;
+  let sharedIsFirstWindow = false;
+  try {
   for (const target of origins) {
     await sessionStep("origin_storage", async () => {
       const existing = context.pages();
       for (const page of existing) {
-        try { if (new URL(page.url()).origin === target.origin) await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: 5_000 }); } catch {}
+        if (page === shared) continue;
+        try {
+          if (new URL(page.url()).origin !== target.origin) continue;
+          if (isInternalNewTabUrl(await shownPageUrl(context, page, !!options.nativeStorage))) continue;
+          await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: 5_000 });
+        } catch {}
       }
-      const page = await context.newPage();
+      if (options.nativeStorage && !shared) {
+        const empty = context.pages().find((candidate) => {
+          try { return candidate.url() === "about:blank"; } catch { return false; }
+        });
+        shared = empty ?? await context.newPage();
+        sharedIsFirstWindow = !!empty;
+      }
+      const page = shared ?? await context.newPage();
       const restoreUrl = `${target.origin}/?__aliasmode_session_restore__=${Date.now()}`;
       let intercepted = false;
       const handler = (route) => {
@@ -868,7 +1020,8 @@ export async function restoreSession(browser, context, payload, options = {}) {
           await cdp.send("Network.setBypassServiceWorker", { bypass: true });
         }
         await context.route(restoreUrl, handler);
-        await page.goto(restoreUrl, { waitUntil: "domcontentloaded", timeout: 10_000 });
+        if (shared) await replaceDocument(page, restoreUrl, 10_000);
+        else await page.goto(restoreUrl, { waitUntil: "domcontentloaded", timeout: 10_000 });
         if (!intercepted) throw new Error("Restore navigation was not intercepted");
         if (new URL(page.url()).origin !== target.origin) throw new Error("wrong restore origin");
       await page.evaluate(async ({ entries, databases, source, isFirefox, databaseRules }) => {
@@ -910,14 +1063,18 @@ export async function restoreSession(browser, context, payload, options = {}) {
         });
       } finally {
         await context.unroute(restoreUrl, handler).catch(() => {});
-        await page.close();
+        if (!shared) await page.close();
         if (cdp) await cdp.detach().catch(() => {});
       }
     });
   }
+  } finally {
+    if (shared && sharedIsFirstWindow) await replaceDocument(shared, "about:blank", 5_000).catch(() => {});
+    else await shared?.close().catch(() => {});
+  }
   await sessionStep("cookie_clear", () => context.clearCookies());
   if (cookies.length) await sessionStep("cookie_add", () => context.addCookies(cookies));
-  await sessionStep("navigation", () => navigatePages(context, payload.urls, !!payload.replacePages));
+  await sessionStep("navigation", () => navigatePages(context, payload.urls, !!payload.replacePages, !!options.nativeStorage));
   return null;
 }
 
@@ -1021,11 +1178,13 @@ async function searchProvider(chromium, payload) {
       }
       if (!duck) throw new Error("Chromium did not save DuckDuckGo");
 
+      // Chrome 146 identifies an engine by `modelIndex`; Chromium 155 renamed it to `id`.
       const modelIndex = (engine) => {
-        if (!Number.isInteger(engine.modelIndex) || engine.modelIndex < 0) {
+        const index = Number.isInteger(engine.modelIndex) ? engine.modelIndex : engine.id;
+        if (!Number.isInteger(index) || index < 0) {
           throw new Error("Chromium search engine model index was unavailable");
         }
-        return engine.modelIndex;
+        return index;
       };
       if (duck.canBeActivated) {
         globalThis.chrome.send("setIsActiveSearchEngine", [modelIndex(duck), true]);
@@ -1076,7 +1235,7 @@ export async function operatePersistentContext(browser, context, operation, payl
   }
   if (operation === "cookie-harvest") return context.cookies(Array.isArray(payload.urls) && payload.urls.length ? payload.urls : SESSION_URLS);
   if (operation === "navigate") {
-    await navigatePages(context, payload.urls, !!payload.replacePages);
+    await navigatePages(context, payload.urls, !!payload.replacePages, true);
     return null;
   }
   if (operation === "profile-card") {
@@ -1087,11 +1246,6 @@ export async function operatePersistentContext(browser, context, operation, payl
     try { await page.goto(payload.url, { waitUntil: "domcontentloaded", timeout: 15_000 }); } catch {}
     if (payload.temporary) await page.close().catch(() => {});
     return { createdPageTargetIds: [] };
-  }
-  if (operation === "label-window") {
-    await context.addInitScript({ content: payload.script }).catch(() => {});
-    for (const page of context.pages()) await page.evaluate(payload.script).catch(() => {});
-    return null;
   }
   if (operation === "ensure-cookies") {
     const key = (cookie) => JSON.stringify([
@@ -1125,7 +1279,34 @@ export async function operatePersistentContext(browser, context, operation, payl
     } finally { await page.close().catch(() => {}); }
   }
   if (operation === "page" && payload.kind === "fingerprint") {
-    return capturePrivateFingerprint(context, payload.fingerprintScript, timeout);
+    if (payload.privateProbe) {
+      const { capturePrivateFingerprint } = await import("./privacy-probe.mjs");
+      return capturePrivateFingerprint(context, payload.fingerprintScript, timeout);
+    }
+    // In Firefox a new page is a new window, and the user sees it open and close at each launch.
+    // The empty first window loads the probe document instead, and then becomes empty again.
+    const empty = context.pages().find((candidate) => {
+      try { return candidate.url() === "about:blank"; } catch { return false; }
+    });
+    const page = empty ?? await context.newPage();
+    const url = "https://fingerprint.aliasmode.invalid/?__aliasmode_fingerprint__=1";
+    let intercepted = false;
+    const handler = async (route) => {
+      if (route.request().url() !== url) return route.abort();
+      intercepted = true;
+      return route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><title>Fingerprint</title>" });
+    };
+    try {
+      await page.route("**/*", handler);
+      if (empty) await replaceDocument(page, url, timeout);
+      else await page.goto(url, { waitUntil: "domcontentloaded", timeout });
+      if (!intercepted || page.url() !== url) throw new Error("fingerprint document was not fulfilled locally");
+      return await page.evaluate(payload.fingerprintScript);
+    } finally {
+      if (empty) await replaceDocument(page, "about:blank", 5_000).catch(() => {});
+      await page.unroute("**/*", handler).catch(() => {});
+      if (!empty) await page.close().catch(() => {});
+    }
   }
   if (operation === "page") {
     if (payload.kind === "startup-page") return startupPageSelection(context);
@@ -1216,10 +1397,11 @@ async function operate(chromium, operation, payload) {
               await cdp.detach().catch(() => {});
             }
           }
+          // The card opens as a background tab, so the user's tab stays in front without being
+          // activated again, which would focus it.
           if (canCreate) {
             const page = await context.newPage();
             await page.goto(payload.url, { waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => {});
-            if (automation !== page) await automation.bringToFront().catch(() => {});
           }
         }
         await targetCdp.send("Target.getTargets");
@@ -1235,7 +1417,7 @@ async function operate(chromium, operation, payload) {
       };
     }
     if (operation === "label-window") {
-      await context.addInitScript({ content: payload.script }).catch(() => {});
+      await context.addInitScript({ content: payload.script });
       for (const page of context.pages()) await page.evaluate(payload.script).catch(() => {});
       return null;
     }
@@ -1271,6 +1453,7 @@ async function operate(chromium, operation, payload) {
       } finally { await page.close().catch(() => {}); }
     }
     if (operation === "page" && payload.kind === "fingerprint") {
+      const { capturePrivateFingerprint } = await import("./privacy-probe.mjs");
       return capturePrivateFingerprint(context, payload.fingerprintScript, timeout);
     }
     if (operation === "page") {

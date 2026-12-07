@@ -1,13 +1,13 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { rename, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { homedir } from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { connectOfficial, nonClosingContext } from "./agent/playwright-proxy.mjs";
-import { firefoxPrivacyConfig, firefoxPrivacyPrefs } from "./privacy-policy.mjs";
 import { MAX_BYTES, VERSION, operatePersistentContext } from "./playwright-worker.mjs";
 
 const ROOT = fileURLToPath(new URL(".", import.meta.url));
@@ -58,14 +58,28 @@ export function observedFirefoxCaptureUrl(value) {
   } catch {}
 }
 
-function cleanCamouConfig(config) {
+function setChunkedEnv(name, serialized) {
   for (const key of Object.keys(process.env)) {
-    if (/^CAMOU_CONFIG(?:_\d+)?$/i.test(key)) delete process.env[key];
+    if (new RegExp(`^${name}(?:_\\d+)?$`, "i").test(key)) delete process.env[key];
   }
-  const serialized = JSON.stringify(firefoxPrivacyConfig(config));
   for (let offset = 0; offset < serialized.length; offset += 2047) {
-    process.env[`CAMOU_CONFIG_${Math.floor(offset / 2047) + 1}`] = serialized.slice(offset, offset + 2047);
+    process.env[`${name}_${Math.floor(offset / 2047) + 1}`] = serialized.slice(offset, offset + 2047);
   }
+}
+
+/** JSON with every non-ASCII character escaped, as Python's json.dumps writes it. */
+function asciiJson(value) {
+  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/**
+ * The engine config (CAMOU_CONFIG_n) and its startup preferences (CAMOU_PREFS_n) as ASCII-only
+ * JSON: the engine reads the preferences through the ANSI code page on Windows, and a chunk
+ * boundary can never split a character (a profile name can hold an emoji).
+ */
+export function camouEnvironment(config, prefs) {
+  setChunkedEnv("CAMOU_CONFIG", asciiJson(config));
+  setChunkedEnv("CAMOU_PREFS", prefs && Object.keys(prefs).length ? asciiJson(prefs) : "");
 }
 
 async function readConfig() {
@@ -84,6 +98,7 @@ async function readConfig() {
     || typeof input.executableSha256 !== "string" || !/^[a-f0-9]{64}$/.test(input.executableSha256)
     || typeof input.userDataDir !== "string" || !input.userDataDir
     || !validConfig(input.config)
+    || (input.prefs !== undefined && !validConfig(input.prefs))
     || !input.owner || !isLoopbackEndpoint(input.owner.endpoint)
     || typeof input.owner.token !== "string" || !input.owner.token
     || typeof input.owner.generation !== "string" || !input.owner.generation
@@ -154,30 +169,133 @@ function send(response, status, body) {
   response.end(body);
 }
 
+// The engine copies every response body and every WebSocket frame for Playwright, which made
+// WebSocket-heavy sites (Telegram Web) several times slower. The app reads neither; a script or MCP
+// client may, so the owner turns this on while one is attached (Browser.setNetworkDetail).
+const NETWORK_DETAIL_OFF = { "juggler.networkDetail": false };
+
 export function firefoxLaunchOptions(input) {
+  // A stored graphics identity must show on every computer, also where the browser would turn WebGL off.
+  const graphics = input.config?.["webGl:vendor"] ? { "webgl.force-enabled": true } : {};
   return {
     executablePath: input.executablePath,
     viewport: null,
+    // Pages see the computer's colour scheme, motion, contrast and forced colours, as in stock
+    // Firefox. Playwright otherwise emulates light, no-preference and none in every page; null
+    // ("no-override") leaves them to the system, as upstream Camoufox's STOCK_MEDIA_DEFAULTS do.
+    colorScheme: null,
+    reducedMotion: null,
+    forcedColors: null,
+    contrast: null,
     ...(input.proxy ? {
       proxy: input.proxy,
       firefoxUserPrefs: {
         "media.peerconnection.ice.proxy_only": true,
         "media.peerconnection.ice.default_address_only": true,
         "media.peerconnection.ice.no_host": true,
+        ...NETWORK_DETAIL_OFF,
+        ...graphics,
       },
     } : {
       // No proxy: keep WebRTC on the default route so a system VPN's IP is used, not the real NIC.
-      firefoxUserPrefs: { "media.peerconnection.ice.default_address_only": true },
+      firefoxUserPrefs: { "media.peerconnection.ice.default_address_only": true, ...NETWORK_DETAIL_OFF, ...graphics },
     }),
     ...(input.headless === undefined ? {} : { headless: input.headless }),
-    firefoxUserPrefs: firefoxPrivacyPrefs(),
     ...(input.args ? { args: input.args } : {}),
   };
 }
 
+/** The user's Downloads folder: XDG_DOWNLOAD_DIR on Linux, else ~/Downloads. */
+export function downloadsDirectory(env = process.env, home = homedir(), platform = process.platform) {
+  if (platform === "linux") {
+    try {
+      const config = env.XDG_CONFIG_HOME || join(home, ".config");
+      const line = readFileSync(join(config, "user-dirs.dirs"), "utf8").match(/^\s*XDG_DOWNLOAD_DIR="([^"\n]+)"/m);
+      if (line) {
+        const raw = line[1];
+        const dir = /^\$HOME(\/|$)/.test(raw) ? join(home, raw.slice(5)) : raw;
+        if (isAbsolute(dir) && resolve(dir) !== resolve(home)) return dir;
+      }
+    } catch {}
+  }
+  return join(home, "Downloads");
+}
+
+/** A free path in `dir` for `name`, as "name (1).ext" when taken. The empty file reserves the name. */
+export function reserveDownloadPath(dir, name) {
+  mkdirSync(dir, { recursive: true });
+  const safe = basename(String(name || "").replace(/\\/g, "/")) || "download";
+  const ext = extname(safe);
+  const stem = ext ? safe.slice(0, -ext.length) : safe;
+  for (let i = 0; ; i++) {
+    const path = join(dir, i ? `${stem} (${i})${ext}` : safe);
+    try { writeFileSync(path, "", { flag: "wx" }); return path; }
+    catch (error) { if (error?.code !== "EEXIST") throw error; }
+  }
+}
+
+/** The NTFS "downloaded from the Internet" mark, as stock Firefox writes it. */
+export function zoneIdentifier(url) {
+  const host = /^https?:\/\//i.test(url || "") ? url : "about:internet";
+  return `[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=${host}\r\n`;
+}
+
+// Windows and macOS warn before opening a file marked as downloaded; errors are not important.
+async function markDownloaded(path, url) {
+  try {
+    if (process.platform === "win32") await writeFile(`${path}:Zone.Identifier`, zoneIdentifier(url));
+    else if (process.platform === "darwin") {
+      const stamp = Math.floor(Date.now() / 1000).toString(16);
+      await promisify(execFile)("xattr", ["-w", "com.apple.quarantine", `0081;${stamp};AliasMode;`, path]);
+    }
+  } catch {}
+}
+
+// The engine saves downloads under a temporary name that goes away on close. Copy each one to the
+// Downloads folder under its real name; script and MCP clients still receive the download event.
+// The copy gets its real name only when whole, so a failed download leaves no file behind.
+export async function saveDownload(download, directory = downloadsDirectory) {
+  let path;
+  try {
+    path = reserveDownloadPath(directory(), download.suggestedFilename());
+    await download.saveAs(`${path}.part`);
+    await rename(`${path}.part`, path);
+  } catch {
+    if (path) await Promise.all([unlink(`${path}.part`), unlink(path)].map((job) => job.catch(() => {})));
+    return;
+  }
+  await markDownloaded(path, download.url());
+}
+
+export function saveFirefoxDownloads(context, directory = downloadsDirectory) {
+  const watch = (page) => page.on?.("download", (download) => { void saveDownload(download, directory); });
+  for (const page of context.pages()) watch(page);
+  context.on?.("page", watch);
+}
+
+/**
+ * Whether the browser may still show a page. The engine drops a tab from the page list when its
+ * content process crashes, yet the tab stays in its window (the crashed-tab page) and nothing adds it
+ * back. After a crash an empty list is no proof that the user closed the last window, and the app
+ * would close a browser the user still sees.
+ */
+export function trackFirefoxPages(context) {
+  let crashed = false;
+  const watch = (page) => page.once?.("crash", () => { crashed = true; });
+  for (const page of context.pages()) watch(page);
+  context.on?.("page", watch);
+  return () => crashed || context.pages().length > 0;
+}
+
 async function launchOwner(input) {
   if (await sha256File(input.executablePath) !== input.executableSha256) throw typed("operation_failed");
-  cleanCamouConfig(input.config);
+  if (input.strictPrivacy) {
+    const { firefoxPrivacyConfig, firefoxPrivacyPrefs } = await import("./privacy-policy.mjs");
+    camouEnvironment(firefoxPrivacyConfig(input.config), { ...input.prefs, ...firefoxPrivacyPrefs() });
+  } else {
+    camouEnvironment(input.config, input.prefs);
+  }
+  process.env.ALIASMODE_FIREFOX_SESSION_GENERATION = input.sessionGeneration ?? input.owner.generation;
   let runtime;
   try { runtime = await import(pathToFileURL(join(ROOT, "node_modules", "playwright-core", "index.mjs")).href); } catch { throw typed("runtime_unavailable"); }
   if (!runtime.firefox) throw typed("runtime_unavailable");
@@ -214,10 +332,16 @@ async function run() {
   };
   const observePage = (page) => {
     try { observeUrl(page.url()); } catch {}
-    page.on?.("framenavigated", (frame) => { try { observeUrl(frame.url()); } catch {} });
+    // Only the page itself counts. An embedded frame has its own partitioned storage, and a capture
+    // of its origin would open a window for it at every checkpoint.
+    page.on?.("framenavigated", (frame) => {
+      try { if (frame === page.mainFrame()) observeUrl(frame.url()); } catch {}
+    });
   };
   for (const page of context.pages()) observePage(page);
   context.on?.("page", observePage);
+  const hasPages = trackFirefoxPages(context);
+  saveFirefoxDownloads(context);
   let official;
   let closed = false;
   let closing = false;
@@ -229,19 +353,32 @@ async function run() {
     try { url = page.url(); } catch {}
     return { id, url };
   });
+  let playwrightServer;
+  let playwrightEndpoint;
+  // Clients connected to the Playwright server. The Local API hands its URL out on every start,
+  // so full network detail follows connected clients, not the server's existence.
+  let playwrightClients = 0;
+  // An engine before the lean network build does not know the method; it keeps full detail.
+  const updateNetworkDetail = () => context?._connection?.toImpl?.(context)?._browser?.session
+    ?.send("Browser.setNetworkDetail", { enabled: !!(official || playwrightClients) })
+    .catch(() => {});
   const closeOfficial = async () => {
     const current = official;
     official = undefined;
     await current?.client.close().catch(() => {});
     await current?.server.close().catch(() => {});
+    if (current) await updateNetworkDetail();
   };
-  let playwrightServer;
-  let playwrightEndpoint;
   const closePlaywrightServer = async () => {
     const current = playwrightServer;
     playwrightServer = undefined;
     playwrightEndpoint = undefined;
-    await current?.close();
+    playwrightClients = 0;
+    try {
+      await current?.close();
+    } finally {
+      if (current) await updateNetworkDetail();
+    }
   };
   const initializePlaywrightServer = async () => {
     if (playwrightEndpoint) return playwrightEndpoint;
@@ -260,6 +397,15 @@ async function run() {
     try {
       playwrightEndpoint = await bridge.listen(0, "127.0.0.1");
       playwrightServer = bridge;
+      bridge._wsServer?._wsServer?.on("connection", (ws) => {
+        playwrightClients++;
+        void updateNetworkDetail();
+        ws.once("close", () => {
+          if (playwrightServer !== bridge) return;
+          playwrightClients--;
+          void updateNetworkDetail();
+        });
+      });
       return playwrightEndpoint;
     } catch (error) {
       await bridge.close().catch(() => {});
@@ -294,7 +440,10 @@ async function run() {
   };
   const initializeOfficial = async () => {
     if (official) return official;
+    // Loaded on first use: @playwright/mcp and the MCP SDK cost about 0.8 s at worker start.
+    const { connectOfficial, nonClosingContext } = await import("./agent/playwright-proxy.mjs");
     official = await connectOfficial("aliasmode-firefox-owner", async () => nonClosingContext(context));
+    await updateNetworkDetail();
     return official;
   };
   const operation = async (name, payload) => {
@@ -303,7 +452,7 @@ async function run() {
     if (name === "session-capture") {
       const seed = payload.captureSeed;
       if (seed === undefined || (seed && typeof seed === "object" && !Array.isArray(seed) && Array.isArray(seed.origins))) {
-        const origins = new Set([...(seed?.origins ?? []), ...observedOrigins]);
+        const origins = new Set([...(seed?.origins ?? []), ...(seed?.openTabsOnly ? [] : observedOrigins)]);
         payload = {
           ...payload,
           captureSeed: {
@@ -323,14 +472,20 @@ async function run() {
       browserPid,
       profileId: input.profileId,
       pageTargets: pageTargets(),
-      hasPages: context.pages().length > 0,
+      hasPages: hasPages(),
     };
     if (name === "bring-to-front") {
+      const pageFor = (target) => target && context.pages().find((item) => pageIds.get(item) === target.id);
       const targets = pageTargets();
-      const target = payload.targetId
-        ? targets.find((item) => item.id === payload.targetId)
-        : targets[0];
-      const page = target && context.pages().find((item) => pageIds.get(item) === target.id);
+      const pages = targets.map(pageFor).filter(Boolean);
+      // Raising a page also selects its tab, so without a target raise the tab already shown.
+      let page = payload.targetId ? pageFor(targets.find((item) => item.id === payload.targetId)) : undefined;
+      if (!payload.targetId) {
+        for (const candidate of pages) {
+          if (await candidate.evaluate(() => document.visibilityState === "visible").catch(() => false)) { page = candidate; break; }
+        }
+        page ??= pages[0];
+      }
       if (!page) throw typed("operation_failed");
       await page.bringToFront();
       return null;
@@ -363,8 +518,12 @@ async function run() {
       }
       try {
         const requestValue = await readRequest(request);
-        const runOperation = queue.then(() => operation(requestValue.operation, requestValue.payload));
-        queue = runOperation.catch(() => {});
+        // status only reads memory. Behind a capture (up to minutes) it timed out, and a running
+        // browser read as gone. Every other operation runs one at a time.
+        const runOperation = requestValue.operation === "status"
+          ? operation(requestValue.operation, requestValue.payload)
+          : queue.then(() => operation(requestValue.operation, requestValue.payload));
+        if (requestValue.operation !== "status") queue = runOperation.catch(() => {});
         const result = await runOperation;
         if (requestValue.operation === "close") {
           await stopContext();

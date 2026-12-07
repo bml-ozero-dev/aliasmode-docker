@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { LifecycleAdmissionController } from "./lifecycle-admission.ts";
 import { ProfileStore } from "./store.ts";
+import { CloudApiError } from "./cloud-client.ts";
 import { buildNewProfile } from "./create.ts";
+import { decodePortableProfile, encodePortableProfile } from "./portable-profile.ts";
 import {
   serveAutomationApi,
   serveDashboard,
@@ -16,18 +18,23 @@ test("profile identity cards do not fetch egress IP automatically", () => {
   expect(webSource).not.toContain("ip-api.com/json");
   expect(webSource).not.toContain("checking egress IP");
   expect(webSource).toContain("AliasMode Firefox");
-  expect(webSource).toContain("no CDP, PDF, or Chrome extensions");
+  expect(webSource).toContain("Playwright, MCP, and Firefox add-ons");
 });
 
 test("identity cards load stored Chromium and Firefox metadata without egress lookup", async () => {
   const store = new ProfileStore(":memory:");
-  const chromium = buildNewProfile({ engine: "chromium", name: "Chromium card" }, () => false);
+  const chromium = buildNewProfile({ chromiumRuntime: "cloakbrowser", name: "Chromium card" }, () => false);
   const firefox = buildNewProfile({ engine: "firefox", name: "Firefox card" }, (id) => id === chromium.id);
-  store.upsertProfiles([chromium, firefox]);
+  const chromium155 = buildNewProfile({ chromiumRuntime: "aliasmode", name: "Chromium 155 card" }, (id) => id === chromium.id || id === firefox.id);
+  store.upsertProfiles([chromium, firefox, chromium155]);
   const server = serveDashboard({ port: 0, launcher: {} as any, store, log: () => {} });
 
   try {
-    for (const [profile, browser] of [[chromium, "CloakBrowser"], [firefox, "AliasMode Firefox"]] as const) {
+    for (const [profile, browser] of [
+      [chromium, "CloakBrowser"],
+      [firefox, "AliasMode Firefox"],
+      [chromium155, "AliasMode Chromium"],
+    ] as const) {
       const response = await fetch(`http://127.0.0.1:${server.port}/card?id=${profile.id}`);
       expect(response.status).toBe(200);
       const card = await response.text();
@@ -45,6 +52,32 @@ test("dashboard serves in production mode so it never watches the app folder", a
   const server = serveDashboard({ port: 0, launcher: {} as any, store: {} as any, log: () => {} });
   try {
     expect(server.development).toBe(false);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("dashboard serves company routes after checking the agent gateway", async () => {
+  const routed: string[] = [];
+  const server = serveDashboard({
+    port: 0,
+    launcher: {} as any,
+    store: {} as any,
+    log: () => {},
+    extraRequest: async (req) => {
+      const pathname = new URL(req.url).pathname;
+      routed.push(pathname);
+      return Response.json({ pathname });
+    },
+  });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const company = await fetch(`${base}/local/wps-status`);
+    expect(company.status).toBe(200);
+    expect(await company.json()).toEqual({ pathname: "/local/wps-status" });
+    const agent = await fetch(`${base}/api/agent/v1/connect`);
+    expect(agent.status).toBe(503);
+    expect(routed).toEqual(["/local/wps-status"]);
   } finally {
     await server.stop(true);
   }
@@ -299,8 +332,6 @@ test("Cloud automation API routes browser control through the Cloud lifecycle", 
     expect(calls).toEqual(['open:k1:["--flag"]', "close:k1"]);
     expect(localStarts).toBe(0);
 
-    const blocked = await fetch(`${origin}/api/v1/user/update`, { method: "POST" });
-    expect(blocked.status).toBe(503);
     const destructive = await fetch(`${origin}/api/v1/user/delete`, { method: "POST" });
     expect(destructive.status).toBe(503);
   } finally {
@@ -427,6 +458,48 @@ test("Cloud folder and profile errors never fall back to the local store", async
   }
 });
 
+test("the Local API gives a closed Cloud profile a new identity through Cloud", async () => {
+  const store = new ProfileStore(":memory:");
+  const profile = buildNewProfile({ engine: "chromium", chromiumRuntime: "cloakbrowser", name: "cloud" }, () => false);
+  const updates: any[] = [];
+  const resets: string[] = [];
+  const markers: string[] = [];
+  let signedIn = true;
+  const server = serveAutomationApi({
+    port: 0, launcher: {
+      resetUserDataRefusal: () => undefined,
+      resetUserData: async (id: string) => { resets.push(id); },
+      recordNewIdentity: (id: string, token: string) => { markers.push(`${id}:${token}`); },
+    } as any, store,
+    appConfig: { read: () => ({ mode: "cloud" }) } as any,
+    cloudConnection: { client: {
+      getProfile: async () => {
+        if (!signedIn) throw new CloudApiError("AliasMode Cloud authentication is required", "authentication_required", 401);
+        return { ok: true, profile: { id: profile.id, version: 3, activeOpens: [], permission: "edit" }, payload: encodePortableProfile(profile) };
+      },
+      updateProfile: async (_id: string, request: any) => { updates.push(request); return { ok: true }; },
+    } } as any,
+    cloudBrowser: {} as any,
+    log: () => {},
+  });
+  const post = async () => (await fetch(`http://127.0.0.1:${server.port}/api/v2/browser-profile/new-identity`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ profile_id: profile.id }),
+  })).json();
+  try {
+    expect(await post()).toEqual({ code: 0, msg: "success", data: { profile_id: profile.id, reopened: false } });
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({ expectedVersion: 3, payload: { session: { cookies: [] } } });
+    expect(resets).toEqual([profile.id]);
+    expect(markers).toEqual([`${profile.id}:${updates[0].payload.session.newIdentity}`]);
+    expect(store.getProfile(profile.id)!.fingerprintSeed).toBe(updates[0].payload.profile.fingerprintSeed);
+    signedIn = false;
+    expect(await post()).toEqual({ code: -1, msg: "AliasMode Cloud authentication is required", data: {} });
+  } finally {
+    await server.stop(true);
+    store.close();
+  }
+});
+
 test("Cloud automation API stays closed when the Cloud lifecycle is unavailable", async () => {
   const store = new ProfileStore(":memory:");
   const server = serveAutomationApi({
@@ -440,6 +513,144 @@ test("Cloud automation API stays closed when the Cloud lifecycle is unavailable"
   try {
     const response = await fetch(`http://127.0.0.1:${server.port}/api/v1/browser/start?user_id=k1`);
     expect(response.status).toBe(503);
+  } finally {
+    await server.stop(true);
+    store.close();
+  }
+});
+
+test("Cloud user/update changes the proxy of open and closed profiles", async () => {
+  const store = new ProfileStore(":memory:");
+  // Port 9 on loopback refuses at once, so the exit timezone lookups fail fast.
+  const oldProxy = { type: "http", host: "127.0.0.1", port: "8", user: "", pass: "" };
+  const open = buildNewProfile({ name: "open", proxy: oldProxy }, () => false);
+  const closed = buildNewProfile({ name: "closed", proxy: oldProxy }, (id) => id === open.id);
+  store.upsertProfile(open);
+  const committed: any[] = [];
+  const updates: any[] = [];
+  const payload = encodePortableProfile(closed);
+  const server = serveAutomationApi({
+    port: 0, launcher: {} as any, store,
+    appConfig: { read: () => ({ mode: "cloud" }) } as any,
+    cloudConnection: { client: {
+      getProfile: async () => ({ ok: true, profile: { id: closed.id, version: 3, activeOpens: [] }, payload }),
+      updateProfile: async (id: string, request: any) => {
+        updates.push({ id, ...request });
+        return { ok: true };
+      },
+    } } as any,
+    cloudBrowser: {
+      canEditLive: (id: string) => id === open.id,
+      commitLiveEdit: async (profile: any) => {
+        committed.push(profile);
+        return true;
+      },
+    } as any,
+    log: () => {},
+  });
+  const update = (body: unknown) => fetch(`http://127.0.0.1:${server.port}/api/v1/user/update`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }).then((response) => response.json());
+  const config = { proxy_type: "socks5", proxy_host: "127.0.0.1", proxy_port: "9", proxy_user: "u:1", proxy_password: "p@ss:word" };
+  const proxy = { type: "socks5", host: "127.0.0.1", port: "9", user: "u:1", pass: "p@ss:word" };
+  try {
+    expect(await update({ user_id: open.id, user_proxy_config: config })).toMatchObject({ code: 0 });
+    expect(committed).toMatchObject([{ id: open.id, name: "open", proxy }]);
+
+    expect(await update({ user_id: closed.id, user_proxy_config: config })).toMatchObject({ code: 0 });
+    expect(decodePortableProfile(updates[0].payload).profile).toMatchObject({ name: "closed", proxy });
+
+    expect(await update({ user_id: closed.id, user_proxy_config: { proxy_soft: "no_proxy" } })).toMatchObject({ code: 0 });
+    expect(decodePortableProfile(updates[1].payload).profile.proxy).toBeNull();
+  } finally {
+    await server.stop(true);
+    store.close();
+  }
+});
+
+test("Cloud user/update of an open profile follows the exit language unless the user typed one", async () => {
+  const store = new ProfileStore(":memory:");
+  const oldProxy = { type: "http", host: "127.0.0.1", port: "8", user: "", pass: "" };
+  const follow = { ...buildNewProfile({ name: "follow", proxy: oldProxy }, () => false), timezone: "Asia/Kolkata", locale: "hi-IN" };
+  const typed = { ...buildNewProfile({ name: "typed", proxy: oldProxy }, (id) => id === follow.id), timezone: "Asia/Kolkata", locale: "hi-IN", localeManual: true };
+  store.upsertProfiles([follow, typed]);
+  const committed: any[] = [];
+  const server = serveAutomationApi({
+    port: 0, launcher: {} as any, store,
+    appConfig: { read: () => ({ mode: "cloud" }) } as any,
+    cloudBrowser: { canEditLive: () => true, commitLiveEdit: async (profile: any) => { committed.push(profile); return true; } } as any,
+    log: () => {},
+  });
+  const realFetch = globalThis.fetch;
+  const lookups = spyOn(globalThis, "fetch").mockImplementation(((url: string | URL | Request, init?: RequestInit) => String(url).startsWith(`http://127.0.0.1:${server.port}/`)
+    ? realFetch(url, init)
+    : Promise.resolve(Response.json({ status: "success", timezone: "Europe/Paris", countryCode: "FR", country_code: "FR" }))) as typeof fetch);
+  try {
+    for (const profile of [follow, typed]) {
+      const response = await fetch(`http://127.0.0.1:${server.port}/api/v1/user/update`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ user_id: profile.id, user_proxy_config: { proxy_type: "http", proxy_host: "127.0.0.1", proxy_port: "9" } }),
+      });
+      expect(await response.json()).toMatchObject({ code: 0 });
+    }
+    expect(committed).toMatchObject([
+      { id: follow.id, timezone: "Europe/Paris", locale: "fr-FR" },
+      { id: typed.id, timezone: "Europe/Paris", locale: "hi-IN" },
+    ]);
+  } finally {
+    lookups.mockRestore();
+    await server.stop(true);
+    store.close();
+  }
+});
+
+test("Cloud user/update renames and saves credentials on open and closed profiles", async () => {
+  const store = new ProfileStore(":memory:");
+  const open = buildNewProfile({ name: "open-old", username: "old", password: "old-pw" }, () => false);
+  const closed = buildNewProfile(
+    { name: "closed-old", username: "old", password: "old-pw", twofa: "SEED" },
+    (id) => id === open.id,
+  );
+  store.upsertProfile(open);
+  const committed: any[] = [];
+  const updates: any[] = [];
+  const payload = encodePortableProfile(closed);
+  const server = serveAutomationApi({
+    port: 0, launcher: {} as any, store,
+    appConfig: { read: () => ({ mode: "cloud" }) } as any,
+    cloudConnection: { client: {
+      getProfile: async () => ({ ok: true, profile: { id: closed.id, version: 3, activeOpens: [] }, payload }),
+      updateProfile: async (id: string, request: any) => {
+        updates.push({ id, ...request });
+        return { ok: true };
+      },
+    } } as any,
+    cloudBrowser: {
+      canEditLive: (id: string) => id === open.id,
+      commitLiveEdit: async (profile: any) => {
+        committed.push(profile);
+        return true;
+      },
+    } as any,
+    log: () => {},
+  });
+  const update = (body: unknown) => fetch(`http://127.0.0.1:${server.port}/api/v1/user/update`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }).then((response) => response.json());
+  try {
+    expect(await update({ user_id: open.id, name: "newname", username: "newname", password: "new-pw" }))
+      .toMatchObject({ code: 0 });
+    expect(committed).toMatchObject([{ id: open.id, name: "newname", username: "newname", password: "new-pw" }]);
+
+    expect(await update({ user_id: closed.id, name: "closed-new", username: "closed-new" }))
+      .toMatchObject({ code: 0 });
+    expect(updates).toMatchObject([{ id: closed.id, expectedVersion: 3 }]);
+    expect(decodePortableProfile(updates[0].payload).profile).toMatchObject({
+      name: "closed-new",
+      username: "closed-new",
+      password: "old-pw",
+      twofa: "SEED",
+    });
   } finally {
     await server.stop(true);
     store.close();

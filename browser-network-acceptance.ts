@@ -30,7 +30,10 @@ const browsers: any[] = [];
 const children: any[] = [];
 let phase = "setup";
 let upstreamOnline = true;
-let receiver: any, upstream: any, websocket: any, relay: ProxyRelay | undefined;
+let receiver: ReturnType<typeof createHttpsServer> | undefined;
+let upstream: ReturnType<typeof createHttpServer> | undefined;
+let websocket: WebSocketServer | undefined;
+let relay: ProxyRelay | undefined;
 const report: any = { ok: false, checks: [], limitations: [
   "Disposable environments and controlled HTTPS receiver; no real account traffic.",
   "Exact synthetic DNS mappings and one temporary certificate allow direct-path positive control.",
@@ -53,7 +56,7 @@ const listen = (server: any) => new Promise<number>((resolve, reject) => {
   server.once("error", reject);
   server.listen(0, "127.0.0.1", () => resolve(server.address().port));
 });
-const requireCheck = (condition: unknown, message: string) => { if (!condition) throw new Error(message); };
+function requireCheck(condition: unknown, message: string): asserts condition { if (!condition) throw new Error(message); }
 try {
   const certificateScript = `
 $ErrorActionPreference = 'Stop'
@@ -115,7 +118,7 @@ $cert.Dispose(); $rsa.Dispose()
   websocket = new WebSocketServer({ server: receiver });
   websocket.on("connection", (ws, req) => {
     const url = new URL(req.url!, "https://audit-page.test");
-    received.push({ phase: url.searchParams.get("phase") ?? "", channel: "websocket", viaProxy: proxySourcePorts.has(req.socket.remotePort) });
+    received.push({ phase: url.searchParams.get("phase") ?? "", channel: "websocket", viaProxy: req.socket.remotePort !== undefined && proxySourcePorts.has(req.socket.remotePort) });
     ws.send("ok");
   });
   const targetPort = await listen(receiver);
@@ -147,8 +150,8 @@ $cert.Dispose(); $rsa.Dispose()
     proxy: { ...relaySpec, port: String(upstreamPort) } };
   const basicPrivacy = parseBasicPrivacy({ version: 1, environments: [{ profileId: profile.id, mailHosts: ["qiye.aliyun.com"],
     proxy: { type: profile.proxy.type, host: profile.proxy.host, port: profile.proxy.port } }] });
-  const launcher = new Launcher({ store, dataRoot: scratch, binaryPath: settings.browserPath, basicPrivacy });
-  const directLauncher = new Launcher({ store, dataRoot: scratch, binaryPath: settings.browserPath });
+  const launcher = new Launcher({ localService: true, store, dataRoot: scratch, binaryPath: settings.browserPath, basicPrivacy });
+  const directLauncher = new Launcher({ localService: true, store, dataRoot: scratch, binaryPath: settings.browserPath });
   const launch = async (proxied: boolean) => {
     const userData = join(scratch, proxied ? "proxied" : "direct");
     if (proxied) {
@@ -175,7 +178,9 @@ $cert.Dispose(); $rsa.Dispose()
   if (!mailOnly) {
   phase = "direct-control";
   const directBrowser = await launch(false);
-  const directPage = await directBrowser.contexts()[0].newPage();
+  const directContext = directBrowser.contexts()[0];
+  requireCheck(directContext, "direct browser context missing");
+  const directPage = await directContext.newPage();
   await directPage.goto(`${origin}/probe/control?phase=${phase}`, { timeout: 5000 });
   requireCheck(received.some(r => r.phase === phase && !r.viaProxy), "direct receiver positive control failed");
   report.checks.push({ phase, receiverVerified: true });
@@ -184,7 +189,9 @@ $cert.Dispose(); $rsa.Dispose()
 
   phase = "proxy-setup";
   const browser = await launch(true);
-  const page = await browser.contexts()[0].newPage();
+  const proxyContext = browser.contexts()[0];
+  requireCheck(proxyContext, "proxied browser context missing");
+  const page = await proxyContext.newPage();
   const cdp = await page.context().newCDPSession(page);
   const requests = new Map<string, { phase: string; channel: string }>();
   await cdp.send("Network.enable");
@@ -268,6 +275,7 @@ $cert.Dispose(); $rsa.Dispose()
   }
   phase = "protected-mail";
   const context = browser.contexts()[0];
+  requireCheck(context, "proxied browser context missing");
   const extensionsPage = await context.newPage();
   await extensionsPage.goto("chrome://extensions", { timeout: 5000 });
   await extensionsPage.locator("extensions-item").first().waitFor({ timeout: 5000 });

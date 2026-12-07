@@ -12,6 +12,9 @@ on:
       - scripts/firefox-owner-smoke-manager.mjs
       - launcher.ts
       - firefox-config.ts
+      - firefox-fonts.ts
+      - firefox-media.ts
+      - firefox-data/**
       - firefox-runtime.ts
       - firefox-install.ts
       - browser-install.ts
@@ -40,6 +43,9 @@ on:
       - scripts/firefox-owner-smoke-manager.mjs
       - launcher.ts
       - firefox-config.ts
+      - firefox-fonts.ts
+      - firefox-media.ts
+      - firefox-data/**
       - firefox-runtime.ts
       - firefox-install.ts
       - browser-install.ts
@@ -63,6 +69,16 @@ permissions:
   actions: read
   contents: read
 
+# The aliasmode/aliasmode-firefox build.yml run under test (release aliasmode-runtime-159.0-beta.43-r1).
+# The macOS and Linux jobs install the archive of the release that the app pins; its archives are
+# that run's archives, without fonts of other operating systems (the app downloads font packs).
+env:
+  ALIASMODE_FIREFOX_RELEASE: aliasmode-runtime-159.0-beta.43-r1
+  ALIASMODE_FIREFOX_BUILD_RUN_ID: "46225281047"
+  ALIASMODE_FIREFOX_BUILD_EVENT: workflow_dispatch
+  ALIASMODE_FIREFOX_BUILD_BRANCH: wip/159-3
+  ALIASMODE_FIREFOX_BUILD_SHA: 910254420db91d8f1ffdf619a8196e58bf6d7179
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -85,7 +101,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
-          $run = gh api repos/aliasmode/aliasmode-firefox/actions/runs/36421765188 | ConvertFrom-Json
+          $run = gh api "repos/aliasmode/aliasmode-firefox/actions/runs/$env:ALIASMODE_FIREFOX_BUILD_RUN_ID" | ConvertFrom-Json
           if (
             $run.name -cne "Build and Release" -or
             $run.path -cne ".github/workflows/build.yml" -or
@@ -93,9 +109,9 @@ jobs:
             $run.head_repository.full_name -cne "aliasmode/aliasmode-firefox" -or
             $run.status -cne "completed" -or
             $run.conclusion -cne "success" -or
-            $run.event -cne "push" -or
-            $run.head_branch -cne "firefox-engine" -or
-            $run.head_sha -cne "013ebace6cc69c1979c7a86636139e91face6419"
+            $run.event -cne $env:ALIASMODE_FIREFOX_BUILD_EVENT -or
+            $run.head_branch -cne $env:ALIASMODE_FIREFOX_BUILD_BRANCH -or
+            $run.head_sha -cne $env:ALIASMODE_FIREFOX_BUILD_SHA
           ) {
             throw "AliasMode Firefox source build provenance is invalid"
           }
@@ -105,18 +121,26 @@ jobs:
           path: artifacts/firefox
           github-token: ${{ github.token }}
           repository: aliasmode/aliasmode-firefox
-          run-id: "36421765188"
+          run-id: ${{ env.ALIASMODE_FIREFOX_BUILD_RUN_ID }}
       - name: Extract verified owned browser
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $root = Resolve-Path ".\artifacts\firefox"
+          # The build artifact carries the archive and its checksum file.
+          $sums = Join-Path $root "SHA256SUMS-windows-x86_64"
+          if (Test-Path -LiteralPath $sums) {
+            $listed = ((Get-Content -LiteralPath $sums -Raw).Trim() -split '\s+')[0]
+            $actual = (Get-FileHash -LiteralPath (Join-Path $root "aliasmode-159.0-beta.43-win.x86_64.zip") -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($listed -cne $actual) { throw "AliasMode Firefox archive does not match its checksum file" }
+            Remove-Item -LiteralPath $sums
+          }
           $entries = @(Get-ChildItem -LiteralPath $root -Force)
           if (
             $entries.Count -ne 1 -or
             $entries[0].PSIsContainer -or
             (($entries[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or
-            $entries[0].Name -cne "aliasmode-152.0.4-beta.30-win.x86_64.zip"
+            $entries[0].Name -cne "aliasmode-159.0-beta.43-win.x86_64.zip"
           ) {
             throw "AliasMode Firefox artifact must contain exactly the approved archive"
           }
@@ -134,8 +158,8 @@ jobs:
           Write-Host "stdout: $version"
           Write-Host "stderr: $versionError"
           (Get-Item -LiteralPath $executables[0].FullName).VersionInfo | Select-Object ProductVersion, FileVersion, CompanyName, ProductName | Format-List
-          if ($process.ExitCode -ne 0 -or $version -notmatch '152\.0\.4') {
-            throw "owned AliasMode Firefox did not report Firefox 152.0.4"
+          if ($process.ExitCode -ne 0 -or $version -notmatch '159\.0') {
+            throw "owned AliasMode Firefox did not report Firefox 159.0"
           }
           "ALIASMODE_FIREFOX_BINARY_PATH=$($executables[0].FullName)" | Add-Content $env:GITHUB_ENV
           "ALIASMODE_FIREFOX_BINARY_SHA256=$((Get-FileHash -LiteralPath $executables[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant())" | Add-Content $env:GITHUB_ENV
@@ -241,12 +265,17 @@ jobs:
             runner: ubuntu-24.04
             platform: linux
             architecture: x86_64
-            artifact: AliasModeBuilds-linux-x86_64
+            archive: aliasmode-159.0-beta.43-lin.x86_64.zip
           - name: macOS arm64
             runner: macos-15
             platform: darwin
             architecture: arm64
-            artifact: AliasModeBuilds-macos-arm64
+            archive: aliasmode-159.0-beta.43-mac.arm64.zip
+          - name: macOS x64
+            runner: macos-15-intel
+            platform: darwin
+            architecture: x86_64
+            archive: aliasmode-159.0-beta.43-mac.x86_64.zip
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -266,7 +295,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          run="$(gh api repos/aliasmode/aliasmode-firefox/actions/runs/36421766981)"
+          run="$(gh api "repos/aliasmode/aliasmode-firefox/actions/runs/$ALIASMODE_FIREFOX_BUILD_RUN_ID")"
           node -e '
             const run = JSON.parse(process.argv[1]);
             const expected = {
@@ -274,9 +303,9 @@ jobs:
               path: ".github/workflows/build.yml",
               status: "completed",
               conclusion: "success",
-              event: "push",
-              head_branch: "firefox-runtime-macos-linux",
-              head_sha: "013ebace6cc69c1979c7a86636139e91face6419",
+              event: process.env.ALIASMODE_FIREFOX_BUILD_EVENT,
+              head_branch: process.env.ALIASMODE_FIREFOX_BUILD_BRANCH,
+              head_sha: process.env.ALIASMODE_FIREFOX_BUILD_SHA,
             };
             for (const [key, value] of Object.entries(expected)) {
               if (run[key] !== value) throw new Error(`invalid source build ${key}`);
@@ -285,13 +314,10 @@ jobs:
               throw new Error("invalid AliasMode Firefox source repository");
             }
           ' "$run"
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: artifacts/firefox
-          github-token: ${{ github.token }}
-          repository: aliasmode/aliasmode-firefox
-          run-id: "36421766981"
+      - name: Download the pinned release archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$ALIASMODE_FIREFOX_RELEASE" --repo aliasmode/aliasmode-firefox --pattern "${{ matrix.archive }}" --dir artifacts/firefox
       - name: Install verified owned browser
         shell: bash
         run: |
@@ -328,10 +354,10 @@ jobs:
           if [[ "${{ matrix.platform }}" == "linux" ]]; then
             grep -Eq 'ELF 64-bit.*x86-64' <<<"$binary_info"
           else
-            grep -Eq 'Mach-O.*arm64' <<<"$binary_info"
+            grep -Eq 'Mach-O.*${{ matrix.architecture }}' <<<"$binary_info"
           fi
           version="$("$ALIASMODE_FIREFOX_BINARY_PATH" --version 2>&1)"
-          [[ "$version" =~ 152\.0\.4 ]]
+          [[ "$version" =~ 159\.0 ]]
           printf 'Firefox native binary: %s\n' "$binary_info"
           printf 'Firefox version: %s\n' "$version"
       - name: Prove source setup supplies Cloud browser runtimes
@@ -363,20 +389,27 @@ jobs:
           else
             bun --no-env-file "$GITHUB_WORKSPACE/cli.ts" __cloud-launcher-smoke --headless --state-root "$proof"
           fi
+          # A Cloud V3 payload on Apple Silicon must download and open AliasMode's own Mac Chromium build.
+          if [[ "${{ matrix.platform }}" == "darwin" && "${{ matrix.architecture }}" == "arm64" ]]; then
+            bun --no-env-file "$GITHUB_WORKSPACE/cli.ts" __cloud-launcher-smoke --chromium-runtime aliasmode --headless --state-root "$proof/cloud-beta-state"
+            runtime_dir="$(cd "$GITHUB_WORKSPACE" && bun --no-env-file -e 'const m = await import("./aliasmode-chromium.ts"); console.log(m.ALIASMODE_CHROMIUM_RUNTIME_DIR)')"
+            test -x "$proof/cloud-beta-state/runtimes/$runtime_dir/Chromium.app/Contents/MacOS/Chromium"
+          fi
           bun --no-env-file "$GITHUB_WORKSPACE/cli.ts" __cloud-launcher-smoke --engine firefox --headless --state-root "$proof"
           printf 'ALIASMODE_SOURCE_RUNTIME_ROOT=%s\n' "$proof" >> "$GITHUB_ENV"
+      # The previous runtime has no Intel package.
       - name: Install previous macOS runtime for profile upgrade proof
-        if: matrix.platform == 'darwin'
+        if: matrix.platform == 'darwin' && matrix.architecture == 'arm64'
         shell: bash
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/previous-firefox.zip"
           destination="$RUNNER_TEMP/previous-firefox"
-          curl --fail --location --silent --show-error 'https://github.com/aliasmode/aliasmode-firefox/releases/download/aliasmode-runtime-152.0.4-beta.30-r1/aliasmode-152.0.4-beta.30-mac.arm64.zip' --output "$archive"
-          printf '%s  %s\n' fc2cf78d13f91e65772b99f3c059dd4ddc6f951c7b9c5bd3c4cc5bfbeb8db2ca "$archive" | shasum -a 256 --check
+          curl --fail --location --silent --show-error 'https://github.com/aliasmode/aliasmode-firefox/releases/download/aliasmode-runtime-152.0.4-beta.30-r4/aliasmode-152.0.4-beta.30-mac.arm64.zip' --output "$archive"
+          printf '%s  %s\n' a9847893bbe0472114cfc35b9f67ecb741f9a59002ac7d9e867634594792d320 "$archive" | shasum -a 256 --check
           ditto -x -k "$archive" "$destination"
           browser="$destination/AliasMode.app/Contents/MacOS/aliasmode"
-          printf '%s  %s\n' 5180e6170bb467755a2816f24586a9a5f6ab02a3336e8e0b2df9a58185b2e61d "$browser" | shasum -a 256 --check
+          printf '%s  %s\n' 20e2f8c93457eaf5cbd73a2580d1abdf436fbe54894e14fa7dc69469c1925ee9 "$browser" | shasum -a 256 --check
           printf 'ALIASMODE_PREVIOUS_FIREFOX_BINARY_PATH=%s\n' "$browser" >> "$GITHUB_ENV"
       - name: Prove persistent contexts, MCP, scripts, and storage
         shell: bash
@@ -386,13 +419,14 @@ jobs:
           if [[ "${{ matrix.platform }}" == "linux" ]]; then
             xvfb-run -a node scripts/firefox-compatibility-smoke.mjs "$ALIASMODE_FIREFOX_BINARY_PATH" "$RUNNER_TEMP/firefox-headed-proof" --headed
           else
-            node scripts/firefox-compatibility-smoke.mjs "$ALIASMODE_FIREFOX_BINARY_PATH" "$RUNNER_TEMP/firefox-headed-proof" --headed --native-ui --previous-browser "$ALIASMODE_PREVIOUS_FIREFOX_BINARY_PATH"
+            node scripts/firefox-compatibility-smoke.mjs "$ALIASMODE_FIREFOX_BINARY_PATH" "$RUNNER_TEMP/firefox-headed-proof" --headed --native-ui \
+              ${ALIASMODE_PREVIOUS_FIREFOX_BINARY_PATH:+--previous-browser "$ALIASMODE_PREVIOUS_FIREFOX_BINARY_PATH"}
           fi
       - name: Upload macOS native Firefox UI evidence
         if: always() && matrix.platform == 'darwin'
         uses: actions/upload-artifact@v4
         with:
-          name: firefox-macos-native-ui
+          name: firefox-macos-native-ui-${{ matrix.architecture }}
           path: |
             ${{ runner.temp }}/firefox-headed-proof/firefox-dock-tabs-*.png
             ${{ runner.temp }}/firefox-headed-proof/firefox-native-buttons-*.txt

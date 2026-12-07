@@ -6,6 +6,7 @@ import {
   bundleLoggedInPlatforms,
   bundleTabUrls,
   bundleTelegramClient,
+  telegramHomeClient,
   canonicalUserPageUrl,
   collectSessionFromContext,
   isSessionCookie,
@@ -18,11 +19,17 @@ import {
   restoreOriginStorage,
   SessionRestoreError,
   sessionBundleSignature,
+  sessionLoginSignature,
   TELEGRAM_AUTH_INDEXEDDB_RULES,
   telegramAuthSignature,
   writeSession,
   writeSessionToBrowser,
+  keepUnreadableOrigins,
+  sessionCaptureSeed,
+  workerCaptureSeed,
 } from "./session.ts";
+
+const PACKAGED_NODE = process.platform === "win32" ? "node.exe" : "node";
 
 test("playwrightTransportAttribution reads the shared transport counters", () => {
   const key = Symbol.for("aliasmode.playwrightTransportStats");
@@ -47,7 +54,7 @@ test("session worker command follows source and packaged runtime layouts", () =>
 
   const packaged = join("AliasMode", "playwright");
   expect(readSessionWorkerCommand("ws://browser", packaged)).toEqual([
-    join(packaged, "node", "node.exe"),
+    join(packaged, "node", PACKAGED_NODE),
     join(packaged, "worker.mjs"),
   ]);
 });
@@ -514,6 +521,16 @@ test("Telegram client/signature recognizes current accountN storage and preserve
   expect(bundleTelegramClient(JSON.stringify({ origins: [{ origin: "https://web.telegram.org", localStorage: [{ name: "kz_version", value: '"K"' }] }] }))).toBe("k");
 });
 
+test("Telegram opens on Web K unless a live login was made on Web A", () => {
+  const login = { origin: "https://web.telegram.org", localStorage: [{ name: "account1", value: JSON.stringify({ dcId: 4, dc4_auth_key: "KEY", userId: "1" }) }] };
+  expect(telegramHomeClient(JSON.stringify({ cookies: [], telegramClient: "k", origins: [login] }))).toBe("k");
+  expect(telegramHomeClient(JSON.stringify({ cookies: [], telegramClient: "a", origins: [login] }))).toBe("a");
+  expect(telegramHomeClient(JSON.stringify({ cookies: [], origins: [login] }))).toBe("a");
+  // Logged out: the next login is made on Web K, even where the last one was on Web A.
+  expect(telegramHomeClient(JSON.stringify({ cookies: [], telegramClient: "a", origins: [] }))).toBe("k");
+  expect(telegramHomeClient(JSON.stringify({ cookies: [] }))).toBe("k");
+});
+
 test("isSessionCookie matches supported platform hosts and rejects others", () => {
   expect(isSessionCookie({ domain: ".x.com" })).toBe(true);
   expect(isSessionCookie({ domain: "x.com" })).toBe(true);
@@ -776,6 +793,42 @@ test("restoreOriginStorage restores only origins present in the bundle, never wi
   expect(restored[0]).toContain("ruleFor(database.name)");
   expect(restored[1]).toContain("dc2_auth_key");
   expect(restored[1]).toContain("localStorage.setItem");
+});
+
+test("restoreOriginStorage never loads a Chrome Web Store origin", async () => {
+  // AliasMode Chromium 155 exits when a routed document loads on a Web Store origin.
+  const navigated: string[] = [];
+  const page = { async goto(url: string) { navigated.push(url); }, async evaluate() {}, async close() {} };
+  await restoreOriginStorage({ pages: () => [page] }, [
+    { origin: "https://chrome.google.com", localStorage: [{ name: "a", value: "1" }] },
+    { origin: "https://chromewebstore.google.com", localStorage: [] },
+    { origin: "https://example.com", localStorage: [{ name: "auth", value: "value" }] },
+  ]);
+  expect(navigated.filter((u) => u !== "about:blank")).toEqual(["https://example.com"]);
+});
+
+test("collectSessionFromContext opens no capture page on a Chrome Web Store origin", async () => {
+  const routed: string[] = [];
+  let handler: ((route: { fulfill: () => Promise<void> }) => unknown) | undefined;
+  const makePage = () => {
+    let current = "about:blank";
+    return {
+      url: () => current,
+      async goto(url: string) { current = url; await handler?.({ fulfill: async () => {} }); },
+      async close() {},
+    };
+  };
+  const ctx = {
+    pages: () => [],
+    async newPage() { return makePage(); },
+    async route(url: string, value: typeof handler) { routed.push(new URL(url).origin); handler = value; },
+    async unroute() { handler = undefined; },
+    async storageState() { return { cookies: [], origins: [] }; },
+  };
+  await collectSessionFromContext(ctx, {
+    origins: ["https://chrome.google.com", "https://chromewebstore.google.com", "https://example.com"],
+  });
+  expect(routed).toEqual(["https://example.com"]);
 });
 
 test("restoreOriginStorage restores selected passcode IndexedDB first, then verified localStorage", async () => {
@@ -1457,3 +1510,54 @@ for (const startupTabUrl of [
     expect(events).toEqual(["connect", "goto:https://x.com/home", "close"]);
   });
 }
+
+test("an origin that the browser cannot open keeps its saved storage", () => {
+  const saved = JSON.stringify({
+    cookies: [],
+    origins: [
+      { origin: "https://blocked.example", localStorage: [{ name: "login", value: "saved" }] },
+      { origin: "https://open.example", localStorage: [{ name: "old", value: "1" }] },
+    ],
+  });
+  const seed = sessionCaptureSeed(saved);
+  // The worker gets the origin names only, not the saved storage.
+  expect(workerCaptureSeed(seed)).toEqual({ origins: ["https://blocked.example", "https://open.example"] });
+  const fromWorker = JSON.stringify({
+    cookies: [],
+    origins: [{ origin: "https://open.example", localStorage: [{ name: "new", value: "2" }] }],
+    tabs: ["https://open.example/"],
+    unreadableOrigins: ["https://blocked.example", "https://never-saved.example"],
+  });
+  expect(JSON.parse(keepUnreadableOrigins(fromWorker, seed.saved))).toEqual({
+    cookies: [],
+    origins: [
+      { origin: "https://blocked.example", localStorage: [{ name: "login", value: "saved" }] },
+      { origin: "https://open.example", localStorage: [{ name: "new", value: "2" }] },
+    ],
+    tabs: ["https://open.example/"],
+  });
+  // A capture with no such origin passes through unchanged.
+  const plain = JSON.stringify({ cookies: [], origins: [] });
+  expect(keepUnreadableOrigins(plain, seed.saved)).toBe(plain);
+});
+
+test("the login signature changes on a login, logout or account switch but not on other cookies", () => {
+  const bundle = (cookies: Array<{ name: string; value: string; domain: string; expires?: number }>) =>
+    JSON.stringify({ cookies: cookies.map((cookie) => ({ path: "/", ...cookie })), origins: [] });
+  const loggedOut = sessionLoginSignature(bundle([{ name: "guest_id", value: "1", domain: ".x.com" }]));
+  const loggedIn = sessionLoginSignature(bundle([
+    { name: "guest_id", value: "1", domain: ".x.com" },
+    { name: "auth_token", value: "account-a", domain: ".x.com" },
+  ]));
+  expect(loggedIn).not.toBe(loggedOut);
+  expect(sessionLoginSignature(bundle([
+    { name: "guest_id", value: "2", domain: ".x.com" },
+    { name: "auth_token", value: "account-a", domain: ".x.com" },
+    { name: "personalization_id", value: "3", domain: ".x.com" },
+  ]))).toBe(loggedIn);
+  expect(sessionLoginSignature(bundle([{ name: "auth_token", value: "account-b", domain: ".x.com" }]))).not.toBe(loggedIn);
+  expect(sessionLoginSignature(bundle([
+    { name: "guest_id", value: "1", domain: ".x.com" },
+    { name: "auth_token", value: "account-a", domain: ".x.com", expires: 1 },
+  ]))).toBe(loggedOut);
+});

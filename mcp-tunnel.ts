@@ -10,7 +10,7 @@ import {
   type McpTunnelToDevice,
 } from "./contracts/cloud-v1.ts";
 
-interface TunnelChild extends ChildProcessByStdio<Writable, Readable, null> {}
+interface TunnelChild extends ChildProcessByStdio<Writable, Readable, Readable> {}
 
 interface TunnelSocket {
   readonly readyState: number;
@@ -46,11 +46,11 @@ export interface McpTunnelOptions {
   log?: (message: string) => void;
 }
 
-function helperEnvironment(): NodeJS.ProcessEnv {
+export function helperEnvironment(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of [
     "APPDATA", "HOME", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "PATH",
-    "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE",
+    "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "XDG_DATA_HOME",
   ]) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
@@ -91,6 +91,9 @@ export class McpTunnelRuntime implements McpTunnelLifecycle {
   }
 
   refresh(): void {
+    // A token refresh of the same account keeps a live tunnel: the Cloud checks the token only when
+    // the tunnel connects, and a reset ends every remote MCP session and closes the browsers it opened.
+    if (!this.paused && this.socket && this.socket.readyState <= WebSocket.OPEN) return;
     this.paused = false;
     this.resetSocket();
     this.wake();
@@ -210,7 +213,7 @@ export class McpTunnelRuntime implements McpTunnelLifecycle {
       this.options.helperPath ?? defaultHelperPath(),
       ["serve"],
       {
-        stdio: ["pipe", "pipe", "ignore"],
+        stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         env: helperEnvironment(),
       },
@@ -249,6 +252,10 @@ export class McpTunnelRuntime implements McpTunnelLifecycle {
       } catch {
         this.closeChild(sessionId);
       }
+    });
+    // The host reports why it could not start or reach AliasMode on stderr.
+    createInterface({ input: child.stderr, crlfDelay: Infinity }).on("line", (line) => {
+      if (line.trim()) this.options.log?.(`remote MCP host: ${line}`);
     });
     child.once("error", () => this.finishChild(sessionId, false));
     child.once("close", (code) => this.finishChild(sessionId, code === 0));

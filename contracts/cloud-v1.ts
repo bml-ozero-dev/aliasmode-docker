@@ -33,6 +33,17 @@ export type CloudErrorCode =
   | "version_conflict"
   | "validation_failed"
   | "rate_limited"
+  | "insufficient_balance"
+  | "insufficient_credits"
+  | "ai_unavailable"
+  | "ai_upstream_error"
+  | "payload_too_large"
+  | "deposit_amount_out_of_range"
+  | "owner_only"
+  | "partner_unavailable"
+  | "partner_rejected"
+  | "record_not_found"
+  | "monthly_unavailable"
   | "internal_error";
 
 export interface CloudError {
@@ -69,6 +80,8 @@ export interface CloudWorkspace {
 
 export interface CloudFolder {
   name: string;
+  parentName?: string | null;
+  label?: string;
   archivedAt: number | null;
   permission: FolderPermission;
   extensionDefaults: string[];
@@ -76,6 +89,12 @@ export interface CloudFolder {
 
 export interface CloudFolderGrant {
   folderName: string;
+  accountId: string;
+  permission: FolderPermission;
+}
+
+export interface CloudProfileGrant {
+  profileId: string;
   accountId: string;
   permission: FolderPermission;
 }
@@ -96,6 +115,7 @@ export interface CloudMember {
   role: WorkspaceRole;
   joinedAt: number;
   grants: CloudFolderGrant[];
+  profileGrants?: CloudProfileGrant[];
 }
 
 export interface CloudDevice {
@@ -158,6 +178,9 @@ export interface PortableSessionV1 {
   /** Ordered normal web tabs. Duplicates are intentional. */
   tabs?: string[];
   telegramClient?: "a" | "k";
+  /** A UUID only the session a New identity uploads carries. Each other device that opens the profile
+      while Cloud still holds it deletes its own browser data of the profile once. Older clients ignore it. */
+  newIdentity?: string;
 }
 
 export interface CloudProxy {
@@ -258,6 +281,13 @@ export interface PortableProfileV1 {
     tags: string[];
     ua: string;
     timezone: string;
+    /** The user typed the timezone; launches keep it instead of the proxy's. Older clients ignore it. */
+    timezoneManual?: true;
+    /** Save proxy traffic: block images and video autoplay. Older clients ignore it. */
+    blockMedia?: true;
+    locale?: string;
+    /** The user typed the language; it stays when the proxy changes. Older clients ignore it. */
+    localeManual?: true;
     screenWidth: number;
     screenHeight: number;
     fingerprintSeed: number;
@@ -288,11 +318,61 @@ export interface PortableProfileV2 {
   profile: PortableProfileV1["profile"] & {
     engine: "firefox";
     firefox: FirefoxProfileConfig;
+    /** Cores the user set. Older clients reject a profile that carries it. */
+    hardware?: { cores: number };
   };
   session: PortableSessionV1;
 }
 
-export type PortableProfile = PortableProfileV1 | PortableProfileV2;
+/** Chromium on the opt-in AliasMode Chromium runtime. Older clients reject it instead of opening it on CloakBrowser. */
+export interface PortableProfileV3 {
+  schemaVersion: 3;
+  profile: PortableProfileV1["profile"] & {
+    chromiumRuntime: "aliasmode";
+    /** Cores the user set. Older clients reject a profile that carries it. */
+    hardware?: { cores: number };
+    /** Windows display scale the pages draw at, fixed at the profile's first open (1.25 at 125%). */
+    displayScale?: number;
+  };
+  session: PortableSessionV1;
+}
+
+/** CloakBrowser with stored hardware. Older clients reject it instead of opening it with the engine default and saving it without the hardware. */
+export interface PortableProfileV4 {
+  schemaVersion: 4;
+  profile: PortableProfileV1["profile"] & {
+    hardware: { cores: number };
+  };
+  session: PortableSessionV1;
+}
+
+/**
+ * Identity inputs fixed when a profile is made, never empty. Each string is a short lowercase id
+ * (`^[a-z0-9][a-z0-9._-]{0,63}$`); a client keeps an id it does not know unchanged. A client rejects
+ * an unknown key, so a new key needs a new schema version.
+ */
+export interface PortableProfileIdentity {
+  /**
+   * The GPU vendor of the computer the profile was made on, and the GPU decision made then: the full
+   * engine family id (--fingerprint-anchor), or "host" for the engine's host-GPU switch.
+   */
+  gpu?: { vendor: string; anchor?: string };
+  /** Reserved for real variation: the profile's text rendering bucket. */
+  textBucket?: string;
+  /** The engine's media device catalogue of the profile (a positive integer, e.g. 2). */
+  mediaCatalogue?: number;
+}
+
+/** AliasMode Chromium with a stored identity. Older clients reject it instead of opening it without the identity. */
+export interface PortableProfileV5 {
+  schemaVersion: 5;
+  profile: PortableProfileV3["profile"] & {
+    identity: PortableProfileIdentity;
+  };
+  session: PortableSessionV1;
+}
+
+export type PortableProfile = PortableProfileV1 | PortableProfileV2 | PortableProfileV3 | PortableProfileV4 | PortableProfileV5;
 
 export interface CloudProfileSummary {
   id: string;
@@ -316,6 +396,11 @@ export interface CloudOpenWarning {
   deviceLabel: string;
   openedAt: number;
   heartbeatAt: number;
+}
+
+/** Another device's lease that lapsed without a close. Its session after `checkpointAt` is not in Cloud. */
+export interface CloudLapsedOpen extends CloudOpenWarning {
+  checkpointAt: number | null;
 }
 
 export interface CloudStatusResponse {
@@ -373,6 +458,16 @@ export interface ListFoldersResponse {
 
 export interface CreateFolderRequest {
   name: string;
+  parentName?: string | null;
+}
+
+export interface MoveFolderRequest {
+  parentName: string | null;
+}
+
+export interface SetProfileGrantResponse {
+  ok: true;
+  grant: CloudProfileGrant;
 }
 
 export interface RenameFolderRequest {
@@ -484,6 +579,8 @@ export interface OpenProfileResponse {
   baseVersion: number;
   payload: PortableProfile;
   activeOpens: CloudOpenWarning[];
+  /** Leases this open replaced because they lapsed on another device. Absent from older services. */
+  lapsedOpens?: CloudLapsedOpen[];
 }
 
 export interface OpenHeartbeatResponse {
@@ -500,6 +597,21 @@ export interface CloseOpenRequest {
 export interface CloseOpenResponse {
   ok: true;
   status: "accepted";
+  version: number;
+}
+
+/** Save the session of a profile that stays open. `expectedVersion` is the newest version the
+    registration holds: the version it opened, or the version its last checkpoint returned. */
+export interface CheckpointOpenRequest {
+  expectedVersion: number;
+  payload: PortableProfile;
+}
+
+/** `behind`: an earlier checkpoint was already saved as `version`; nothing was written, so save
+    again against `version`. A lapsed or lost lease is a 409 `version_conflict`. */
+export interface CheckpointOpenResponse {
+  ok: true;
+  status: "saved" | "unchanged" | "behind";
   version: number;
 }
 
@@ -587,6 +699,8 @@ export interface PublishedScriptSummary {
   sourceRevision: number;
   publishedAt: string;
   updatedAt: string;
+  /** Published from the site-admin account; Cloud lists these first. Absent means false. */
+  official?: boolean;
 }
 
 export interface PublishedScript extends PublishedScriptSummary {
@@ -611,4 +725,321 @@ export interface ListPublishedScriptsResponse {
   nextOffset: number | null;
 }
 
+/* Credits wallet and proxy purchases. Amounts are integer USD cents; times are epoch milliseconds.
+   Owners deposit and buy; every active member sees the balance and the purchased proxies. */
+
+export type WalletEntryKind = "deposit" | "purchase" | "renewal" | "refund" | "adjustment" | "ai_usage" | "support" | "support_bonus";
+
+export interface CloudWalletEntry {
+  id: string;
+  /** Positive adds credits, negative spends them. */
+  amountCents: number;
+  kind: WalletEntryKind;
+  createdAt: number;
+  description?: string;
+}
+
+export interface CloudCryptoPaymentMethod {
+  id: string;
+  coin: string;
+  network: string;
+  label: string;
+  /** Decimal string in the coin's units, for example "10.25". */
+  amount: string;
+  address: string;
+  paymentUri: string;
+}
+
+export interface CloudWalletDeposit {
+  id: string;
+  amountCents: number;
+  method: "card" | "crypto";
+  /** disputed / refunded: a card chargeback or refund after payment; the balance is unchanged until support decides. */
+  status: "pending" | "paid" | "expired" | "failed" | "disputed" | "refunded";
+  createdAt: number;
+  expiresAt: number | null;
+  paidAt: number | null;
+  /** Present while pending for card deposits: open this page to pay. */
+  card?: { checkoutUrl: string };
+  /** Present while pending for crypto deposits: pay one of these. */
+  crypto?: { methods: CloudCryptoPaymentMethod[] };
+}
+
+export interface GetWalletResponse {
+  ok: true;
+  balanceCents: number;
+  currency: "USD";
+  /** Newest first, at most 50. */
+  entries: CloudWalletEntry[];
+  pendingDeposits: CloudPendingDeposit[];
+}
+
+export interface CloudPendingDeposit {
+  depositId: string;
+  amountCents: number;
+  method: "card" | "crypto";
+  status: "pending";
+  expiresAt?: number;
+}
+
+export interface CreateDepositRequest {
+  /** 500..1000000 ($5.00 to $10,000.00); outside that range the answer is 400 deposit_amount_out_of_range. */
+  amountCents: number;
+  method: "card" | "crypto";
+}
+
+export interface DepositResponse {
+  ok: true;
+  deposit: CloudWalletDeposit;
+}
+
+/** `type` is an opaque NobleProxy id such as `x-twitter-12`; country codes are ISO codes or `ANY`.
+    Send them back unchanged and show `label` and `name`. */
+export interface CloudProxyProduct {
+  type: string;
+  label: string;
+  countries: Array<{ code: string; name: string }>;
+  /** Unit price for quantities from minQty up to the next tier. `publicUnitPriceCents` is NobleProxy's
+      public price for the same tier; optional, the app shows the saving only when it is sent. */
+  tiers: Array<{ minQty: number; unitPriceCents: number; publicUnitPriceCents?: number }>;
+}
+
+export interface ProxyCatalogResponse {
+  ok: true;
+  products: CloudProxyProduct[];
+}
+
+export interface CreateProxyPurchaseRequest {
+  type: string;
+  country: string;
+  quantity: number;
+  /** Client-chosen key; the same key returns the same purchase and never charges twice. */
+  idempotencyKey: string;
+  /** Store placement that led to this purchase (for example `sidebar-cart`); `direct` when none. */
+  src?: string;
+}
+
+export interface CloudProxyPurchase {
+  id: string;
+  idempotencyKey: string;
+  type: string;
+  country: string;
+  quantity: number;
+  totalCents: number;
+  /** pending: charged, waiting for NobleProxy; failed: refunded; needs_review: no NobleProxy answer for
+      24 hours, still charged, support settles it. */
+  status: "pending" | "active" | "failed" | "needs_review";
+  orderId: string | null;
+  failure: string | null;
+  createdAt: number;
+}
+
+export interface CloudPurchasedProxy {
+  id: string;
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  /** NobleProxy names are mapped: any SOCKS variant is socks5, everything else is http. */
+  protocol: "http" | "socks5";
+  country: string;
+}
+
+/** needs_review: the renewal was charged but NobleProxy gave no answer for 24 hours; support settles it. */
+export type ProxyRenewalStatus = "ok" | "pending" | "renewal_failed" | "needs_review";
+export type ProxyRenewalFailure = "insufficient_balance" | "partner_failed";
+
+export interface CloudProxyOrder {
+  id: string;
+  type: string;
+  country: string;
+  quantity: number;
+  expiresAt: number;
+  autoRenew: boolean;
+  renewalStatus: ProxyRenewalStatus;
+  renewalFailure: ProxyRenewalFailure | null;
+  proxies: CloudPurchasedProxy[];
+}
+
+export interface ProxyPurchaseResponse {
+  ok: true;
+  purchase: CloudProxyPurchase;
+  order: CloudProxyOrder | null;
+}
+
+export interface ListPurchasedProxiesResponse {
+  ok: true;
+  orders: CloudProxyOrder[];
+  /** Purchases with status pending or needs_review. */
+  pendingPurchases: CloudProxyPurchase[];
+}
+
+export interface SetAutoRenewRequest {
+  enabled: boolean;
+}
+
+export interface SetAutoRenewResponse {
+  ok: true;
+  orderId: string;
+  autoRenew: boolean;
+}
+
+/** POST /v1/nobleproxy/handoff (owner only, no body): a short-lived link that opens NobleProxy signed in with the
+    owner's verified email. Open `url` in the system browser before `expiresAt` (epoch milliseconds). */
+export interface NobleProxyHandoffResponse {
+  ok: true;
+  url: string;
+  expiresAt: number;
+}
+
+/** One in-app proxy store event. `src` is the placement slug, `at` epoch milliseconds. No personal data. */
+export type StoreEventType = "entry_click" | "store_view" | "pay_click";
+
+export interface StoreEvent {
+  type: StoreEventType;
+  src: string;
+  at: number;
+}
+
+/** POST /v1/store/events: a batch of store events for the placement conversion report. Older Clouds answer 404. */
+export interface StoreEventsRequest {
+  events: StoreEvent[];
+}
+
+export interface StoreEventsResponse {
+  ok: true;
+}
+
+/* Support AliasMode. Amounts are integer USD cents; times are epoch milliseconds. Any active member may support by
+   card or crypto; only the workspace owner may pay from the balance. Tiers come from the amount paid in the last 90
+   days (a quarter), and their perks last 90 days. Every signed-in card, crypto or monthly payment of at least the first tier (not a
+   balance payment) adds bonus credits to the workspace wallet (ledger kind support_bonus): floor(amount × bonusPct
+   / 100) of the tier that the payment's amount reaches on its own. A card or crypto payment is a support deposit with
+   the shape of a wallet deposit (poll GET /v1/wallet/deposits/:id); when it settles, Cloud credits it, spends it as
+   support and adds the bonus. Recurring support (quarterly; the API keeps the name `monthly`) is card only, for the workspace owner: Cloud charges the saved card
+   every 90 days. */
+
+export type SupportTierId = "supporter" | "backer" | "sponsor" | "partner";
+
+export interface SupportTier {
+  id: SupportTierId;
+  /** Support paid in the last 90 days needed for this tier. */
+  minCents: number;
+  name: string;
+  /** Bonus credits for one payment that reaches this tier on its own, in percent (30 = 30%). */
+  bonusPct: number;
+}
+
+export interface SupportMonthly {
+  amountCents: number;
+  /** past_due: the last charge failed and is retried. */
+  status: "active" | "past_due" | "canceled";
+  nextChargeAt: number | null;
+}
+
+export interface SupportDirectoryListing {
+  /** At most 60 characters. */
+  name: string;
+  /** At most 280 characters. */
+  description: string;
+  /** https URL. */
+  url: string;
+  /** Listed in the agency directory only after review, and only while Sponsor+. */
+  approved: boolean;
+}
+
+export interface Supporter {
+  /** The active tier from the last 90 days; null below the first tier. */
+  tier: SupportTierId | null;
+  /** When the current tier lapses unless more support arrives; null without a tier. */
+  activeUntil: number | null;
+  last30Cents: number;
+  lifetimeCents: number;
+  /** Same as lifetimeCents, for older clients. */
+  totalCents: number;
+  displayName: string;
+  /** Shown on aliasmode.com/supporters/. */
+  public: boolean;
+  /** Telegram @username for the Backer+ title, which the owner sets by hand. */
+  telegram: string;
+  /** Sponsor+: shown on the supporters page; the logo only after an admin approves it. */
+  linkUrl: string;
+  logoUrl: string;
+  logoApproved: boolean;
+  since: number;
+  monthly: SupportMonthly | null;
+  directory: SupportDirectoryListing | null;
+}
+
+/** GET /v1/support. Older Clouds answer 404. */
+export interface GetSupportResponse {
+  ok: true;
+  tiers: SupportTier[];
+  supporter: Supporter | null;
+  /** This account may set up monthly support (the workspace owner). */
+  canMonthly: boolean;
+}
+
+export interface SupportProfileFields {
+  /** At most 40 characters. */
+  displayName?: string;
+  /** Default true. */
+  public?: boolean;
+  /** At most 33 characters. */
+  telegram?: string;
+  /** https URLs. */
+  linkUrl?: string;
+  logoUrl?: string;
+}
+
+/** POST /v1/support. `balance` (workspace owner only) spends wallet credits now (402 insufficient_balance when
+    short) and earns no bonus; `card` and `crypto` need at least 500 cents and create a support deposit. */
+export interface CreateSupportRequest extends SupportProfileFields {
+  /** At least 100. */
+  amountCents: number;
+  method: "balance" | "card" | "crypto";
+  /** Placement slug, ^[a-z0-9-]{1,64}$: sidebar, wallet, prompt-card, settings. */
+  source: string;
+  /** Card and workspace owner only, else 400 monthly_unavailable. */
+  monthly?: boolean;
+}
+
+export type CreateSupportResponse =
+  | { ok: true; supporter: Supporter; bonusCents: number }
+  | DepositResponse;
+
+/** PATCH /v1/support/profile. A logo change resets logoApproved; a directory change resets its approval. */
+export interface UpdateSupportProfileRequest extends SupportProfileFields {
+  directory?: Omit<SupportDirectoryListing, "approved">;
+}
+
+/** PATCH /v1/support/profile and DELETE /v1/support/monthly (cancel; perks stay until activeUntil). */
+export interface SupportProfileResponse {
+  ok: true;
+  supporter: Supporter;
+}
+
 export type CloudResult<T> = T | CloudError;
+
+/* AI agent credits. The app runs the agent; Cloud forwards each model call, charging the account's
+   monthly free allowance first and then the workspace wallet. Amounts are micro-USD (1,000,000 = $1). */
+
+export interface AiUsageResponse {
+  period: string;
+  freeAllowanceMicro: number;
+  freeUsedMicro: number;
+  freeLeftMicro: number;
+  balanceCents: number;
+  /** Spent but not yet debited from the wallet (under one cent). */
+  pendingMicro: number;
+  markup: number;
+  model: string;
+}
+
+/** `POST /v1/ai/chat` answers with the model's chat-completions body plus this charge. */
+export interface AiChatCharge {
+  billedMicro: number;
+  freeLeftMicro: number;
+  balanceCents: number;
+  pendingMicro: number;
+}

@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   acceptCloudLegal,
-  addProfileCookie,
+  addProfileCookies,
   CloudSessionRestoreError,
   cloudSessionContextReady,
   createCloudConnector,
@@ -11,6 +11,7 @@ import {
   fetchAppMode,
   fetchCloudAuth,
   fetchCloudEvents,
+  fetchRuntimeDownloads,
   fetchCloudTeam,
   fetchGroupExtensionDefaults,
   setGroupExtensionDefaults,
@@ -30,6 +31,7 @@ import {
   unpublishScript,
   restoreCloudSession,
   selectAppMode,
+  serialLoader,
   signInCloud,
   signOutCloud,
   updateProfile,
@@ -150,21 +152,24 @@ test("dashboard roster carries health and group metadata while tolerating an old
   expect(legacy.groups).toEqual([]);
 });
 
-test("dashboard adds one cookie through a same-origin JSON request", async () => {
+test("dashboard adds cookies to selected profiles through a same-origin JSON request", async () => {
   let input: RequestInfo | URL | undefined;
   let init: RequestInit | undefined;
   globalThis.fetch = (async (nextInput: RequestInfo | URL, nextInit?: RequestInit) => {
     input = nextInput;
     init = nextInit;
-    return Response.json({ ok: true });
+    return Response.json({ ok: true, live: 1, nextStart: 1 });
   }) as unknown as typeof fetch;
 
   const cookie = { name: "session", value: "private", domain: "example.com", path: "/" };
-  await expect(addProfileCookie("profile/id", cookie)).resolves.toEqual({ ok: true });
-  expect(input).toBe("/ui/api/profiles/profile%2Fid/cookies");
+  await expect(addProfileCookies(["profile/id", "b"], cookie)).resolves.toEqual({ ok: true, live: 1, nextStart: 1 });
+  expect(input).toBe("/ui/api/profiles/cookies");
   expect(init?.method).toBe("POST");
   expect(init?.headers).toEqual({ "Content-Type": "application/json" });
-  expect(JSON.parse(String(init?.body))).toEqual(cookie);
+  expect(JSON.parse(String(init?.body))).toEqual({ ids: ["profile/id", "b"], ...cookie });
+
+  await addProfileCookies(["a"], { text: "[]" });
+  expect(JSON.parse(String(init?.body))).toEqual({ ids: ["a"], text: "[]" });
 });
 
 test("dashboard checks an unsaved proxy through same-origin JSON", async () => {
@@ -273,6 +278,20 @@ test("Cloud diagnostics client accepts only the fixed event schema", async () =>
     events: [{ timestamp: 123, type: "unknown" }],
   })) as unknown as typeof fetch;
   await expect(fetchCloudEvents()).rejects.toThrow("invalid data");
+});
+
+test("runtime downloads client reads the downloads in progress", async () => {
+  let requested: RequestInfo | URL | undefined;
+  const downloads = [{ runtime: "aliasmode" as const, receivedBytes: 42, totalBytes: 100 }];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    requested = input;
+    return Response.json({ downloads });
+  }) as unknown as typeof fetch;
+  expect(await fetchRuntimeDownloads()).toEqual(downloads);
+  expect(requested).toBe("/ui/api/runtime-downloads");
+
+  globalThis.fetch = (async () => Response.json({ ok: false, error: "not found" }, { status: 404 })) as unknown as typeof fetch;
+  await expect(fetchRuntimeDownloads()).rejects.toThrow("invalid data");
 });
 
 test("Cloud auth client reads status and sends credentials as JSON", async () => {
@@ -566,4 +585,31 @@ test("public script library calls use the desktop capability and exact contracts
     if (originalWindow === undefined) Reflect.deleteProperty(globalThis, "window");
     else Object.defineProperty(globalThis, "window", { configurable: true, value: originalWindow });
   }
+});
+
+test("roster loads run one at a time and polls never stack on a slow fetch", async () => {
+  const releases: Array<() => void> = [];
+  let runs = 0;
+  const { load, poll } = serialLoader(() => {
+    runs++;
+    return new Promise<void>((resolve) => releases.push(resolve));
+  });
+
+  const first = load();
+  poll();
+  poll();
+  const afterAction = load();
+  expect(load()).toBe(afterAction);
+  expect(runs).toBe(1);
+
+  releases.shift()!();
+  await first;
+  await Promise.resolve();
+  // A load asked for during a fetch waits for a fetch that starts after it.
+  expect(runs).toBe(2);
+  releases.shift()!();
+  await afterAction;
+  poll();
+  expect(runs).toBe(3);
+  releases.shift()!();
 });

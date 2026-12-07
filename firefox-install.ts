@@ -1,7 +1,8 @@
 import { accessSync, constants, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { browserEnvText, sha256File } from "./browser-install.ts";
+import { browserEnvText, sha256File, windowsSystemTool } from "./browser-install.ts";
+import { systemProxyFetch } from "./system-proxy.ts";
 
 export interface FirefoxRuntimeBuild {
   platform: NodeJS.Platform;
@@ -11,25 +12,30 @@ export interface FirefoxRuntimeBuild {
   executableSha256: string;
 }
 
-export const FIREFOX_RUNTIME_VERSION = "152.0.4-beta.30";
-const FIREFOX_RUNTIME_RELEASE = `aliasmode-runtime-${FIREFOX_RUNTIME_VERSION}-r3`;
+export const FIREFOX_RUNTIME_VERSION = "159.0-beta.43";
+const FIREFOX_RUNTIME_RELEASE = `aliasmode-runtime-${FIREFOX_RUNTIME_VERSION}-r1`;
 const FIREFOX_RELEASE_BASE = `https://github.com/aliasmode/aliasmode-firefox/releases/download/${FIREFOX_RUNTIME_RELEASE}`;
 
 export const FIREFOX_RUNTIME_BUILDS: readonly FirefoxRuntimeBuild[] = [
   {
     platform: "linux", arch: "x64", executablePath: "aliasmode",
-    archiveSha256: "53d02da74587f73f8a92bd9ef27bb5505674c3c4f89bc0e20f59353e82b14dca",
-    executableSha256: "961ac5edb9e8ae63c1f9e78908e9585ef7ed43650ca35d7cd55652a14cf5a7c3",
+    archiveSha256: "c2ef1c69892f5bafef32078ade905a13973ebd72e4f92d28894d6a912feae748",
+    executableSha256: "76017e5c29bea3c4d9fa5cc67678c96fc60f457b6816d467907dc9aa59d3cfba",
   },
   {
     platform: "darwin", arch: "arm64", executablePath: "AliasMode.app/Contents/MacOS/aliasmode",
-    archiveSha256: "99718013a49f0aa5bd77dd3f27fbf884a671a708320f7b8a53334e0bb672971a",
-    executableSha256: "4fd5aade6b44fccd7cb5ac3e40f59f2ddc505f6e46cea9c1e9d7aaa74107cc09",
+    archiveSha256: "82b4d18b68eab2f21e59fe2db3f7626d4c6a7915f41a690ff8c591e293172287",
+    executableSha256: "ff6444b020e43af77fd82f92522d4f57bc9487bc5a94a9f19d6e32a1c9224e54",
+  },
+  {
+    platform: "darwin", arch: "x64", executablePath: "AliasMode.app/Contents/MacOS/aliasmode",
+    archiveSha256: "ca4440c0f381539e92094ed9f37a3928a5c52dc02626ba9a8614d67fa3b4b660",
+    executableSha256: "a6fda1b19adefbc287d3e6f010ad12d77173d918118c9c3e614a33fa6a107e22",
   },
   {
     platform: "win32", arch: "x64", executablePath: "aliasmode.exe",
-    archiveSha256: "afd8289e95517379b3ee4a4b2fbda429c2aa078e7a80eb0c2860e387e0f04964",
-    executableSha256: "138e5d0d0af515eacc0417cef0505efce6e8f9d96eba3eed289200bfb78b00d8",
+    archiveSha256: "ef1558f2ed83c635a0813c648b0910a83936b7e082001402cb65e0631c3d3543",
+    executableSha256: "4fcd6bb7af22c8a4a236f6858737c68b4b5a35aaba2735b7fdcf3a4b920bc27d",
   },
 ];
 
@@ -51,9 +57,11 @@ export function firefoxReleaseArchiveUrl(build: FirefoxRuntimeBuild): string {
     ? `aliasmode-${FIREFOX_RUNTIME_VERSION}-lin.x86_64.zip`
     : build.platform === "darwin" && build.arch === "arm64"
       ? `aliasmode-${FIREFOX_RUNTIME_VERSION}-mac.arm64.zip`
-      : build.platform === "win32" && build.arch === "x64"
-        ? `aliasmode-${FIREFOX_RUNTIME_VERSION}-win.x86_64.zip`
-        : "";
+      : build.platform === "darwin" && build.arch === "x64"
+        ? `aliasmode-${FIREFOX_RUNTIME_VERSION}-mac.x86_64.zip`
+        : build.platform === "win32" && build.arch === "x64"
+          ? `aliasmode-${FIREFOX_RUNTIME_VERSION}-win.x86_64.zip`
+          : "";
   if (!name) throw new Error(`No approved AliasMode Firefox release archive is available for ${build.platform} ${build.arch}`);
   return `${FIREFOX_RELEASE_BASE}/${name}`;
 }
@@ -79,9 +87,9 @@ async function downloadFirefoxArchive(
 
 async function extractFirefoxArchive(archive: string, destination: string, platform: NodeJS.Platform): Promise<void> {
   const command = platform === "darwin" ? ["ditto", "-x", "-k", archive, destination]
-    : platform === "win32" ? ["tar.exe", "-xf", archive, "-C", destination]
+    : platform === "win32" ? [windowsSystemTool("tar.exe"), "-xf", archive, "-C", destination]
       : ["unzip", "-q", archive, "-d", destination];
-  if (!Bun.which(command[0]!)) throw new Error(`Firefox setup requires ${command[0]} on PATH`);
+  if (!(platform === "win32" ? existsSync(command[0]!) : Bun.which(command[0]!))) throw new Error(`Firefox setup requires ${command[0]}`);
   const child = Bun.spawn(command, { stdout: "ignore", stderr: "inherit" });
   if (await child.exited !== 0) throw new Error("AliasMode Firefox archive extraction failed");
 }
@@ -99,7 +107,7 @@ export async function installFirefox(
   const cwd = resolve(options.cwd ?? process.cwd());
   const downloaded = options.archive
     ? undefined
-    : await downloadFirefoxArchive(build, cwd, dependencies.fetch ?? fetch);
+    : await downloadFirefoxArchive(build, cwd, dependencies.fetch ?? systemProxyFetch);
   const archive = options.archive ? resolve(options.archive) : downloaded!.archive;
   try {
     if (await sha256File(archive) !== build.archiveSha256) {

@@ -3,11 +3,14 @@ import {restoreOriginStorage} from './session';
 import {accountDomain,accountLoginRules,classifyLoginObservation,sourceLoginState} from './remote-entry/original-login-state.mjs';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-const input=await Bun.stdin.json(),rule=accountLoginRules[input.profileId];let browser;
+const input=await Bun.stdin.json();
+const rule=typeof input?.profileId==='string' && Object.hasOwn(accountLoginRules,input.profileId)
+ ? accountLoginRules[input.profileId as keyof typeof accountLoginRules] : undefined;
+let browser;
 try{
  if(!rule)throw Error('账号不在已授权巡检范围');
  browser=await chromium.connectOverCDP(input.endpoint,{timeout:15000});const context=browser.contexts()[0];if(!context)throw Error('原远程环境尚未就绪');
- async function observe(){
+ const observe=async()=>{
   const existingPages=await Promise.all(context.pages().filter(page=>{try{return accountDomain(input.profileId,new URL(page.url()).hostname)}catch{return false}}).map(async page=>{const text=await page.locator('body').innerText().catch(()=>'');const composerCount=await page.locator('[contenteditable=true]').count();return {url:page.url(),title:await page.title().catch(()=>''),loginState:classifyLoginObservation(input.profileId,{url:page.url(),text,composerCount})};}));
   const probe=await context.newPage();try{
    await probe.goto(rule.probeUrl,{waitUntil:'domcontentloaded',timeout:45000});
@@ -17,9 +20,10 @@ try{
     observation={url:probe.url(),title:await probe.title(),text:text.slice(0,800),loginState:classifyLoginObservation(input.profileId,{url:probe.url(),text,composerCount}),existingPages};
     if(observation.loginState!=='unknown')break;await new Promise(r=>setTimeout(r,500));
    }
+   if(!observation)throw Error('未采集到登录状态');
    return observation;
   }finally{await probe.close();}
- }
+ };
  if(input.action==='probe'){console.log(JSON.stringify({ok:true,...await observe()}));}
  else if(input.action==='capture'){
   const proof=await observe();if(proof.loginState!=='authenticated')throw Error('原远程登录未验证，不导出凭证');

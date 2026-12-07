@@ -10,24 +10,30 @@
  */
 
 import { Database } from "bun:sqlite";
+import { folderTree } from "./folders.ts";
 import type {
   CookieRecord,
   FingerprintVerdict,
   LaunchInfo,
+  LaunchPersona,
   ObservedFingerprint,
   Profile,
   ProfileEngine,
   ProxySpec,
 } from "./types.ts";
-import { normalizeProfileEngine } from "./firefox-config.ts";
+import { completeProfileFingerprint, normalizeChromiumRuntime, normalizeProfileEngine } from "./firefox-config.ts";
+import { normalizeProfileHardware, normalizeProfileIdentity } from "./fingerprint.ts";
 import { normalizeProxySpec } from "./proxy.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
 import { purposeTags, type ProfilePurpose } from './profile-purpose';
 import { assertValidProfile } from "./profile-validation.ts";
 import { sessionSnapshotStatus, type SessionMetadata, type SessionSnapshotStatus, type CaptureFailureReason, type RestoreFailureReason } from "./session-status.ts";
+import { mergeCookies } from "./parse.ts";
 
 export class ProfileStore {
   private db: Database;
+  /** Called after each profile save, so the app can start the downloads that profile needs. */
+  onProfileSaved?: (profile: Profile) => void;
 
   constructor(path = "profiles.sqlite") {
     this.db = new Database(path, { create: true });
@@ -36,6 +42,8 @@ export class ProfileStore {
       CREATE TABLE IF NOT EXISTS profiles (
         id TEXT PRIMARY KEY,
         engine TEXT NOT NULL DEFAULT 'chromium',
+        chromium_runtime TEXT NOT NULL DEFAULT '',
+        hardware_json TEXT NOT NULL DEFAULT '',
         firefox_config_json TEXT NOT NULL DEFAULT '',
         acc_id TEXT NOT NULL DEFAULT '',
         name TEXT NOT NULL DEFAULT '',
@@ -49,6 +57,12 @@ export class ProfileStore {
         proxy_json TEXT,
         ua TEXT NOT NULL DEFAULT '',
         timezone TEXT NOT NULL DEFAULT '',
+        timezone_manual INTEGER NOT NULL DEFAULT 0,
+        locale_manual INTEGER NOT NULL DEFAULT 0,
+        display_scale REAL NOT NULL DEFAULT 0,
+        block_media INTEGER NOT NULL DEFAULT 0,
+        identity_json TEXT NOT NULL DEFAULT '',
+        locale TEXT NOT NULL DEFAULT '',
         screen_width INTEGER NOT NULL DEFAULT 1920,
         screen_height INTEGER NOT NULL DEFAULT 1080,
         fingerprint_seed INTEGER NOT NULL,
@@ -64,6 +78,12 @@ export class ProfileStore {
     `);
     try {
       this.db.exec(`ALTER TABLE profiles ADD COLUMN trashed_at INTEGER NOT NULL DEFAULT 0`);
+    } catch {
+      /* column already exists */
+    }
+    // Cookies added while the profile was closed. The next launch sets them, then clears them.
+    try {
+      this.db.exec(`ALTER TABLE profiles ADD COLUMN pending_cookies_json TEXT NOT NULL DEFAULT '[]'`);
     } catch {
       /* column already exists */
     }
@@ -113,6 +133,7 @@ export class ProfileStore {
       "engine TEXT",
       "firefox_owner_json TEXT",
       "owner_binary_path TEXT",
+      "persona_json TEXT",
     ]) {
       try {
         this.db.exec(`ALTER TABLE launches ADD COLUMN ${column}`);
@@ -133,6 +154,13 @@ export class ProfileStore {
       this.db.exec(`ALTER TABLE groups ADD COLUMN extension_defaults_json TEXT NOT NULL DEFAULT '[]'`);
     } catch {
       /* column already exists */
+    }
+    for (const column of ["parent_name TEXT", "label TEXT"]) {
+      try {
+        this.db.exec(`ALTER TABLE groups ADD COLUMN ${column}`);
+      } catch {
+        /* column already exists */
+      }
     }
     this.db.exec(`INSERT OR IGNORE INTO groups (name) SELECT DISTINCT "group" FROM profiles WHERE "group" <> '' AND trashed_at = 0`);
     this.db.exec(`
@@ -155,6 +183,13 @@ export class ProfileStore {
     for (const col of [
       "engine TEXT NOT NULL DEFAULT 'chromium'",
       "firefox_config_json TEXT NOT NULL DEFAULT ''",
+      "chromium_runtime TEXT NOT NULL DEFAULT ''",
+      "hardware_json TEXT NOT NULL DEFAULT ''",
+      "timezone_manual INTEGER NOT NULL DEFAULT 0",
+      "locale_manual INTEGER NOT NULL DEFAULT 0",
+      "display_scale REAL NOT NULL DEFAULT 0",
+      "block_media INTEGER NOT NULL DEFAULT 0",
+      "identity_json TEXT NOT NULL DEFAULT ''",
     ]) {
       try {
         this.db.exec(`ALTER TABLE profiles ADD COLUMN ${col}`);
@@ -216,6 +251,7 @@ export class ProfileStore {
     // the comparison between them.
     for (const col of [
       "platform_os TEXT NOT NULL DEFAULT ''",
+      "locale TEXT NOT NULL DEFAULT ''",
       "fp_observed_json TEXT NOT NULL DEFAULT ''",
       "fp_expected_json TEXT NOT NULL DEFAULT ''",
       "fp_verdict_json TEXT NOT NULL DEFAULT ''",
@@ -239,10 +275,54 @@ export class ProfileStore {
         /* column already exists */
       }
     }
+    this.completeClosedFingerprints();
+  }
+
+  private completeClosedFingerprints(profileId?: string): void {
+    this.transaction(() => {
+      const rows = this.db.query<any, [string | null]>(
+        `SELECT * FROM profiles WHERE (?1 IS NULL OR id = ?1)
+         AND id NOT IN (SELECT profile_id FROM launches)
+         AND (locale = '' OR engine = 'firefox')`,
+      ).all(profileId ?? null);
+      const update = this.db.query("UPDATE profiles SET locale = ?, firefox_config_json = ?, ua = ? WHERE id = ?");
+      for (const row of rows) {
+        // Corrupt identities must still fail when read, not prevent the whole store from opening.
+        let profile: Profile;
+        try { profile = completeProfileFingerprint(rowToProfile(row)); } catch { continue; }
+        const firefox = profile.firefox ? JSON.stringify(profile.firefox) : "";
+        // A Firefox engine update also changes the version in the user agent.
+        if (profile.locale !== row.locale || firefox !== row.firefox_config_json || profile.ua !== row.ua) {
+          update.run(profile.locale!, firefox, profile.ua, profile.id);
+        }
+      }
+    })();
   }
 
   close(): void {
     this.db.close();
+  }
+
+  /**
+   * Use this in place of bun:sqlite's db.transaction(). That API prepares
+   * statements that close() never finalizes, so the database file stays open
+   * after close() and Windows refuses to delete or rename it. Nested calls
+   * become savepoints, as they do there.
+   */
+  private transaction<A extends unknown[], T>(fn: (...args: A) => T): (...args: A) => T {
+    return (...args) => {
+      const nested = this.db.inTransaction;
+      this.db.exec(nested ? "SAVEPOINT store_tx" : "BEGIN");
+      try {
+        const result = fn(...args);
+        this.db.exec(nested ? "RELEASE store_tx" : "COMMIT");
+        return result;
+      } catch (error) {
+        // SQLite has already ended the transaction after some errors.
+        if (this.db.inTransaction) this.db.exec(nested ? "ROLLBACK TO store_tx; RELEASE store_tx" : "ROLLBACK");
+        throw error;
+      }
+    };
   }
 
   /** Insert or replace a profile's identity. Preserves the existing seeded flag. */
@@ -250,30 +330,44 @@ export class ProfileStore {
     // Defense in depth for direct hub/API/remote callers that bypass the import
     // parser. Invalid full-profile JSON must never reach persistent identity.
     assertValidProfile(p);
+    const existing = this.db
+      .query<{ seeded: number; trashed_at: number; engine: unknown; chromium_runtime: unknown; hardware_json: string; locale: string }, [string]>("SELECT seeded, trashed_at, engine, chromium_runtime, hardware_json, locale FROM profiles WHERE id = ?")
+      .get(p.id);
+    if (!p.locale && existing?.locale) p = { ...p, locale: existing.locale };
+    // The runtime is fixed at creation. An edit or re-import that omits it keeps it.
+    const storedRuntime = existing ? normalizeChromiumRuntime(existing.chromium_runtime, storedProfileEngine(existing.engine)) : undefined;
+    if (!p.chromiumRuntime && storedRuntime) p = { ...p, chromiumRuntime: storedRuntime };
+    // An edit or re-import that omits stored hardware keeps it. setHardware clears it.
+    const storedHardware = existing?.hardware_json || "";
+    if (!p.hardware && storedHardware) p = { ...p, hardware: JSON.parse(storedHardware) };
+    if (!this.getLaunch(p.id)) p = completeProfileFingerprint(p);
     const browser = normalizeProfileEngine(p.engine, p.firefox);
     if (p.proxy && p.proxyError) throw new Error("profile cannot contain both a valid proxy and a proxy quarantine error");
     const proxy = p.proxyError ? null : normalizeProxySpec(p.proxy);
     const proxyError = p.proxyError?.trim() ?? "";
-    const existing = this.db
-      .query<{ seeded: number; trashed_at: number; engine: unknown }, [string]>("SELECT seeded, trashed_at, engine FROM profiles WHERE id = ?")
-      .get(p.id);
     if (existing?.trashed_at) throw new Error("Profile is in Trash; restore it before importing or editing it");
     if (existing && storedProfileEngine(existing.engine) !== browser.engine) {
       throw new Error("profile engine cannot change in place");
     }
+    const chromiumRuntime = normalizeChromiumRuntime(p.chromiumRuntime, browser.engine);
+    if (existing && storedRuntime !== chromiumRuntime) {
+      throw new Error("profile Chromium runtime cannot change in place");
+    }
+    const hardware = normalizeProfileHardware(p.hardware);
+    const hardwareJson = hardware ? JSON.stringify(hardware) : "";
     const seeded = existing ? existing.seeded : p.seeded ? 1 : 0;
     this.db
       .query(
         `INSERT INTO profiles
-           (id, engine, firefox_config_json, acc_id, name, "group", platform, username, password, email, email_password, twofa, proxy_json, proxy_error, extensions_json, tags_json, custom_no, ua, timezone,
+           (id, engine, chromium_runtime, hardware_json, firefox_config_json, acc_id, name, "group", platform, username, password, email, email_password, twofa, proxy_json, proxy_error, extensions_json, tags_json, custom_no, ua, timezone, timezone_manual, locale_manual, block_media, locale,
             screen_width, screen_height, fingerprint_seed, platform_os, fp_observed_json, fp_expected_json, fp_verdict_json, cookies_json, seeded, created_at)
          -- fp_verdict_json is literal '': a verdict is a COMPUTED fact, written
          -- only by saveObservedFingerprint from a real measurement. If a caller
          -- could supply one, an import could hand itself a "verified" badge and
          -- the badge would mean nothing.
-         VALUES ($id,$engine,$firefox,$acc,$name,$group,$platform,$user,$pass,$email,$emailPass,$twofa,$proxy,$proxyError,$ext,$tags,$customNo,$ua,$tz,$w,$h,$seed,$platformOs,$fpObserved,$fpExpected,'',$cookies,$seeded,$created)
+         VALUES ($id,$engine,$chromiumRuntime,$hardware,$firefox,$acc,$name,$group,$platform,$user,$pass,$email,$emailPass,$twofa,$proxy,$proxyError,$ext,$tags,$customNo,$ua,$tz,$tzManual,$localeManual,$blockMedia,$locale,$w,$h,$seed,$platformOs,$fpObserved,$fpExpected,'',$cookies,$seeded,$created)
          ON CONFLICT(id) DO UPDATE SET
-           engine=$engine, firefox_config_json=$firefox,
+           engine=$engine, firefox_config_json=$firefox, hardware_json=$hardware, timezone_manual=$tzManual, locale_manual=$localeManual, block_media=$blockMedia,
            acc_id=$acc, name=$name, "group"=$group, platform=$platform, username=$user, password=$pass,
            email=$email, email_password=$emailPass, twofa=$twofa,
            -- An unrelated edit to a quarantined profile must preserve the raw
@@ -297,7 +391,7 @@ export class ProfileStore {
              WHEN proxy_json IS $proxy THEN timezone
              ELSE ''
            END,
-           screen_width=$w, screen_height=$h,
+           screen_width=$w, screen_height=$h, locale=$locale,
            fingerprint_seed=$seed, platform_os=$platformOs,
            -- An ordinary profile edit carries no capture. Preserving the stored
            -- one keeps a rename from erasing a measurement that is still true.
@@ -317,6 +411,8 @@ export class ProfileStore {
       .run({
         $id: p.id,
         $engine: browser.engine,
+        $chromiumRuntime: chromiumRuntime ?? "",
+        $hardware: hardwareJson,
         $firefox: browser.firefox ? JSON.stringify(browser.firefox) : "",
         $acc: p.accId,
         $name: p.name,
@@ -334,6 +430,10 @@ export class ProfileStore {
         $customNo: p.customNo ?? "",
         $ua: p.ua,
         $tz: p.timezone ?? "",
+        $tzManual: p.timezoneManual ? 1 : 0,
+        $localeManual: p.localeManual ? 1 : 0,
+        $blockMedia: p.blockMedia ? 1 : 0,
+        $locale: p.locale ?? "",
         $w: p.screenWidth,
         $h: p.screenHeight,
         $seed: p.fingerprintSeed,
@@ -347,7 +447,45 @@ export class ProfileStore {
         // before this column stay 0 (creation time was never recorded then).
         $created: Date.now(),
       });
+    // An edit or re-import that omits the display scale keeps it; a Cloud copy that carries one sets it.
+    if (p.displayScale !== undefined) this.setDisplayScale(p.id, p.displayScale);
+    // The identity is fixed at creation: an edit or re-import that omits it keeps it; a Cloud copy that carries one sets it.
+    const identity = chromiumRuntime ? normalizeProfileIdentity(p.identity) : undefined;
+    if (identity) this.db.query("UPDATE profiles SET identity_json = ? WHERE id = ?").run(JSON.stringify(identity), p.id);
     if (p.group) this.registerGroup(p.group);
+    this.onProfileSaved?.(p);
+  }
+
+  /**
+   * "New identity": save the profile's fresh fingerprint and forget what the old one left here:
+   * the saved session, cookies, cookies for the next start, the pinned display scale, stored
+   * hardware, the stored identity and measured or imported fingerprints. An upsert alone keeps those it
+   * is not given.
+   */
+  resetIdentity(p: Profile): void {
+    this.transaction(() => {
+      this.db.query(
+        `UPDATE profiles SET session_json = '', session_restore_pending = 0, cookies_json = '[]', pending_cookies_json = '[]',
+           seeded = 0, display_scale = 0, hardware_json = '', identity_json = '', fp_observed_json = '', fp_expected_json = '', fp_verdict_json = ''
+         WHERE id = ?`,
+      ).run(p.id);
+      this.upsertProfile(p);
+    })();
+  }
+
+  /** Whether another profile, in Trash or not, has this id in other letter case. */
+  hasCaseVariant(id: string): boolean {
+    return !!this.db.query(`SELECT 1 FROM profiles WHERE lower(id) = lower(?) AND id <> ?`).get(id, id);
+  }
+
+  /** Pins the display scale a Chromium 155 profile's pages draw at. */
+  setDisplayScale(id: string, scale: number): void {
+    this.db.query("UPDATE profiles SET display_scale = ? WHERE id = ?").run(scale, id);
+  }
+
+  /** Explicit edits and authoritative restores may clear stored hardware; the engine then chooses. */
+  setHardware(id: string, hardware: Profile["hardware"]): void {
+    this.db.query("UPDATE profiles SET hardware_json = ? WHERE id = ?").run(hardware ? JSON.stringify(hardware) : "", id);
   }
 
   /** Explicit edits and authoritative restores may clear a saved timezone. */
@@ -357,7 +495,7 @@ export class ProfileStore {
 
   /** Apply a prevalidated profile batch atomically (all rows or none). */
   upsertProfiles(profiles: Profile[], sessions: ReadonlyMap<string, string> = new Map()): void {
-    const apply = this.db.transaction((items: Profile[]) => {
+    const apply = this.transaction((items: Profile[]) => {
       for (const profile of items) {
         this.upsertProfile(profile);
         const bundle = sessions.get(profile.id);
@@ -435,6 +573,23 @@ export class ProfileStore {
     return this.db.query<any, []>(`SELECT * FROM profiles WHERE trashed_at = 0 ORDER BY id`).all().map(rowToProfile);
   }
 
+  /** What a Cloud roster row shows from the local copy, read in one query without parsing whole profiles. */
+  listRosterFields(): Map<string, Pick<Profile, "engine" | "chromiumRuntime" | "proxy" | "proxyError">> {
+    const rows = this.db.query<any, []>(
+      `SELECT id, engine, chromium_runtime, proxy_json, proxy_error FROM profiles WHERE trashed_at = 0`,
+    ).all();
+    return new Map(rows.map((row) => {
+      const engine = storedProfileEngine(row.engine);
+      const stored = readStoredProxy(row.proxy_json, row.proxy_error);
+      return [row.id, {
+        engine,
+        ...(engine === "chromium" && row.chromium_runtime === "aliasmode" ? { chromiumRuntime: "aliasmode" as const } : {}),
+        proxy: stored.proxy,
+        ...(stored.error ? { proxyError: stored.error } : {}),
+      }];
+    }));
+  }
+
   count(): number {
     return this.db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM profiles WHERE trashed_at = 0`).get()!.n;
   }
@@ -450,7 +605,7 @@ export class ProfileStore {
   }
 
   trashProfile(id: string): boolean {
-    return this.db.transaction(() => {
+    return this.transaction(() => {
       const changed = this.db.query(`UPDATE profiles SET trashed_at = ? WHERE id = ? AND trashed_at = 0`).run(Date.now(), id);
       if (changed.changes) this.clearAgentTemporary(id);
       return changed.changes > 0;
@@ -458,7 +613,7 @@ export class ProfileStore {
   }
 
   restoreProfile(id: string): boolean {
-    return this.db.transaction(() => {
+    return this.transaction(() => {
       const row = this.db.query<{ group: string }, [string]>(
         `SELECT "group" FROM profiles WHERE id = ? AND trashed_at > 0`,
       ).get(id);
@@ -467,6 +622,42 @@ export class ProfileStore {
       this.registerGroup(row.group);
       return true;
     })();
+  }
+
+  /** Cookies the next launch sets. A cookie with the same name, domain, path and partition replaces the older one. */
+  addPendingCookies(id: string, cookies: CookieRecord[]): number {
+    return this.transaction(() => {
+      const row = this.db.query<{ pending_cookies_json: string }, [string]>(
+        `SELECT pending_cookies_json FROM profiles WHERE id = ? AND trashed_at = 0`,
+      ).get(id);
+      if (!row) throw new Error(`Unknown profile: ${id}`);
+      const merged = mergeCookies(safeParse<CookieRecord[]>(row.pending_cookies_json, []), cookies);
+      this.db.query(`UPDATE profiles SET pending_cookies_json = ? WHERE id = ?`).run(JSON.stringify(merged), id);
+      return merged.length;
+    })();
+  }
+
+  getPendingCookies(id: string): CookieRecord[] {
+    const row = this.db.query<{ pending_cookies_json: string }, [string]>(
+      `SELECT pending_cookies_json FROM profiles WHERE id = ?`,
+    ).get(id);
+    return row ? safeParse<CookieRecord[]>(row.pending_cookies_json, []) : [];
+  }
+
+  /** Remove the pending cookies a launch set. Cookies added during that launch stay pending. */
+  clearPendingCookies(id: string, applied: CookieRecord[]): void {
+    this.transaction(() => {
+      const done = new Set(applied.map((cookie) => JSON.stringify(cookie)));
+      const left = this.getPendingCookies(id).filter((cookie) => !done.has(JSON.stringify(cookie)));
+      this.db.query(`UPDATE profiles SET pending_cookies_json = ? WHERE id = ?`).run(JSON.stringify(left), id);
+    })();
+  }
+
+  /** Pending cookie count per profile with any. */
+  pendingCookieCounts(): Map<string, number> {
+    return new Map(this.db.query<{ id: string; n: number }, []>(
+      `SELECT id, json_array_length(pending_cookies_json) AS n FROM profiles WHERE pending_cookies_json <> '[]'`,
+    ).all().map((row) => [row.id, row.n] as const));
   }
 
   markSeeded(id: string): void {
@@ -532,7 +723,7 @@ export class ProfileStore {
   setGroup(ids: string[], group: string): number {
     if (ids.length === 0) return 0;
     const destination = group.trim();
-    const move = this.db.transaction((profileIds: string[]) => {
+    const move = this.transaction((profileIds: string[]) => {
       if (destination) this.registerGroup(destination);
       let changed = 0;
       for (const id of profileIds) {
@@ -553,6 +744,72 @@ export class ProfileStore {
   registerGroup(name: string): void {
     const n = name.trim();
     if (n) this.db.query(`INSERT OR IGNORE INTO groups (name) VALUES (?)`).run(n);
+  }
+
+  listFolders(): Array<{ name: string; parentName: string | null; label: string }> {
+    return this.db.query<{ name: string; parentName: string | null; label: string }, []>(
+      `SELECT name, parent_name AS parentName, COALESCE(label, name) AS label FROM groups ORDER BY name`,
+    ).all();
+  }
+
+  createGroup(label: string, parentName: string | null = null): { name: string; parentName: string | null; label: string } {
+    const value = label.trim();
+    if (!value) throw new Error("group name required");
+    return this.transaction(() => {
+      const folders = this.listFolders();
+      if (parentName !== null && !folders.some((folder) => folder.name === parentName)) throw new Error("parent folder not found");
+      const name = parentName === null ? value : `${parentName}/${value}`;
+      const existing = folders.find((folder) => folder.name === name);
+      if (existing && (existing.parentName !== parentName || existing.label !== value)) throw new Error("folder already exists");
+      if (!existing) this.db.query(`INSERT INTO groups (name, parent_name, label) VALUES (?, ?, ?)`).run(name, parentName, value);
+      return { name, parentName, label: value };
+    })();
+  }
+
+  private rewriteGroup(from: string, label: string, parentName?: string | null): { moved: number; name: string } {
+    return this.transaction(() => {
+      const folders = this.listFolders();
+      const branch = folderTree(folders).filter((folder) => folder.name === from || folder.ancestors.includes(from));
+      const root = branch[0];
+      if (!root) throw new Error("folder not found");
+      const parent = parentName === undefined ? root.parentName : parentName;
+      if (!label.trim()) throw new Error("group name required");
+      if (parent !== null && (!folders.some((folder) => folder.name === parent) || branch.some((folder) => folder.name === parent))) {
+        throw new Error("invalid parent folder");
+      }
+      const names = new Map<string, string>();
+      for (const folder of branch) {
+        const nextParent = folder === root ? parent : names.get(folder.parentName!)!;
+        const nextLabel = folder === root ? label.trim() : folder.label;
+        names.set(folder.name, nextParent === null ? nextLabel : `${nextParent}/${nextLabel}`);
+      }
+      const targets = new Set(names.values());
+      if (targets.size !== names.size || folders.some((folder) => !names.has(folder.name) && targets.has(folder.name))) throw new Error("folder already exists");
+      let moved = 0;
+      const temporary = new Map(branch.map((folder) => [folder.name, `folder-move-${crypto.randomUUID()}`]));
+      for (const folder of branch) {
+        const temp = temporary.get(folder.name)!;
+        this.db.query(`UPDATE groups SET name = ? WHERE name = ?`).run(temp, folder.name);
+        this.db.query(`UPDATE groups SET parent_name = ? WHERE parent_name = ?`).run(temp, folder.name);
+        moved += this.db.query(`UPDATE profiles SET "group" = ? WHERE "group" = ?`).run(temp, folder.name).changes;
+      }
+      for (const folder of branch) {
+        const name = names.get(folder.name)!;
+        const temp = temporary.get(folder.name)!;
+        this.db.query(`UPDATE groups SET name = ?, parent_name = ?, label = ? WHERE name = ?`)
+          .run(name, folder === root ? parent : names.get(folder.parentName!)!, folder === root ? label.trim() : folder.label, temp);
+        this.db.query(`UPDATE groups SET parent_name = ? WHERE parent_name = ?`).run(name, temp);
+        this.db.query(`UPDATE profiles SET "group" = ? WHERE "group" = ?`).run(name, temp);
+      }
+      return { moved, name: names.get(from)! };
+    })();
+  }
+
+  moveGroup(name: string, parentName: string | null): { name: string; parentName: string | null; label: string } {
+    const folder = this.listFolders().find((item) => item.name === name);
+    if (!folder) throw new Error("folder not found");
+    const result = this.rewriteGroup(name, folder.label, parentName);
+    return { name: result.name, parentName, label: folder.label };
   }
 
   getGroupExtensionDefaults(name: string): string[] {
@@ -578,16 +835,15 @@ export class ProfileStore {
     const group = name.trim();
     if (!group) throw new Error("group name required");
     const defaultExtensions = normalizeExtensionIds(extensionIds);
-    const apply = this.db.transaction(() => {
+    const apply = this.transaction(() => {
       this.registerGroup(group);
       this.db.query(`UPDATE groups SET extension_defaults_json = ? WHERE name = ?`)
         .run(JSON.stringify(defaultExtensions), group);
       let changed = 0;
       for (const profile of this.listProfiles()) {
         if (profile.group !== group) continue;
-        const extensions = profile.engine === "firefox" ? [] : defaultExtensions;
-        if (sameStrings(profile.extensions ?? [], extensions)) continue;
-        profile.extensions = [...extensions];
+        if (sameStrings(profile.extensions ?? [], defaultExtensions)) continue;
+        profile.extensions = [...defaultExtensions];
         this.upsertProfile(profile);
         changed++;
       }
@@ -598,10 +854,6 @@ export class ProfileStore {
 
   /** Apply a named destination's default unless assignments were explicitly supplied. */
   applyGroupExtensionDefaults(profile: Profile, previousGroup: string | null, extensionsExplicit: boolean): void {
-    if (profile.engine === "firefox") {
-      profile.extensions = [];
-      return;
-    }
     const destination = profile.group.trim();
     if (extensionsExplicit || !destination || previousGroup?.trim() === destination) return;
     profile.extensions = this.getGroupExtensionDefaults(destination);
@@ -609,12 +861,20 @@ export class ProfileStore {
 
   /**
    * Rename a group: move every member profile from `from` to `to`, and migrate
-   * its defaults. If `to` exists the groups merge and its defaults win.
+   * its defaults. Existing flat leaf groups retain their legacy merge behavior.
    */
   renameGroup(from: string, to: string): number {
     const source = from.trim(), destination = to.trim();
     if (!source || !destination || source === destination) return 0;
-    const rename = this.db.transaction(() => {
+    const folders = this.listFolders();
+    const sourceFolder = folders.find((folder) => folder.name === source);
+    if (!sourceFolder) return 0;
+    const destinationFolder = folders.find((folder) => folder.name === destination);
+    if (!destinationFolder || sourceFolder.parentName !== null || destinationFolder.parentName !== null ||
+        folders.some((folder) => folder.parentName === source || folder.parentName === destination)) {
+      return this.rewriteGroup(source, destination).moved;
+    }
+    const rename = this.transaction(() => {
       const destinationExists = !!this.db
         .query<{ found: number }, [string]>(`SELECT 1 AS found FROM groups WHERE name = ?`)
         .get(destination);
@@ -636,7 +896,8 @@ export class ProfileStore {
    */
   deleteGroup(name: string): number {
     const n = name.trim();
-    const remove = this.db.transaction(() => {
+    const remove = this.transaction(() => {
+      if (this.db.query(`SELECT 1 FROM groups WHERE parent_name = ?`).get(n)) throw new Error("Move or delete subfolders first.");
       const res = this.db.query(`UPDATE profiles SET "group" = '' WHERE "group" = ? AND trashed_at = 0`).run(n);
       this.db.query(`DELETE FROM groups WHERE name = ?`).run(n);
       return Number(res.changes);
@@ -697,7 +958,7 @@ export class ProfileStore {
 
   /** Remove an extension id from every profile and group default that contains it. */
   unassignExtension(id: string): void {
-    const unassign = this.db.transaction(() => {
+    const unassign = this.transaction(() => {
       for (const group of this.listGroupExtensionDefaults()) {
         if (!group.extensions.includes(id)) continue;
         this.db.query(`UPDATE groups SET extension_defaults_json = ? WHERE name = ?`)
@@ -804,16 +1065,17 @@ export class ProfileStore {
            (profile_id, pid, debug_port, ws, started_at, relay_port, session_base_version,
             binary_path, user_data_dir, binary_sha256, persona_digest, headless,
             search_bootstrap_revision, process_group_id, root_start_time,
-            engine, firefox_owner_json, owner_binary_path)
+            engine, firefox_owner_json, owner_binary_path, persona_json)
          VALUES ($id,$pid,$port,$ws,$at,$relay,$base,$binary,$data,$binary_sha,$persona,$headless,$search_bootstrap,$pgid,$root_start,
-                 $engine,$firefox_owner,$owner_binary)
+                 $engine,$firefox_owner,$owner_binary,$persona_json)
          ON CONFLICT(profile_id) DO UPDATE SET
            pid=$pid, debug_port=$port, ws=$ws, started_at=$at, relay_port=$relay,
            session_base_version=$base, binary_path=$binary, user_data_dir=$data,
            binary_sha256=$binary_sha, persona_digest=$persona, headless=$headless,
            search_bootstrap_revision=$search_bootstrap,
            process_group_id=$pgid, root_start_time=$root_start,
-           engine=$engine, firefox_owner_json=$firefox_owner, owner_binary_path=$owner_binary`,
+           engine=$engine, firefox_owner_json=$firefox_owner, owner_binary_path=$owner_binary,
+           persona_json=$persona_json`,
       )
       .run({
         $id: info.profileId,
@@ -834,10 +1096,17 @@ export class ProfileStore {
         $engine: firefox.engine ?? null,
         $firefox_owner: firefox.firefoxOwner === undefined ? null : JSON.stringify(firefox.firefoxOwner),
         $owner_binary: firefox.ownerBinaryPath ?? null,
+        $persona_json: info.persona ? JSON.stringify(info.persona) : null,
       });
     // Mirror the launch time onto the profile so the AdsPower user/list facade
     // can report last_open_time (the launches row is deleted on stop).
     this.db.query(`UPDATE profiles SET last_open_at = ? WHERE id = ?`).run(info.startedAt, info.profileId);
+  }
+
+  /** Record the launch identity of a launch made before it was stored. */
+  setLaunchPersona(profileId: string, startedAt: number, persona: LaunchPersona): void {
+    this.db.query(`UPDATE launches SET persona_json = ? WHERE profile_id = ? AND started_at = ? AND persona_json IS NULL`)
+      .run(JSON.stringify(persona), profileId, startedAt);
   }
 
   updateLaunchSessionBaseVersion(profileId: string, version: number): void {
@@ -856,7 +1125,10 @@ export class ProfileStore {
   }
 
   clearLaunch(profileId: string): void {
-    this.db.query(`DELETE FROM launches WHERE profile_id = ?`).run(profileId);
+    this.transaction(() => {
+      this.db.query(`DELETE FROM launches WHERE profile_id = ?`).run(profileId);
+      this.completeClosedFingerprints(profileId);
+    })();
   }
 }
 
@@ -898,6 +1170,9 @@ function rowToProfile(row: any): Profile {
   return {
     id: row.id,
     engine: browser.engine,
+    ...(row.chromium_runtime ? { chromiumRuntime: normalizeChromiumRuntime(row.chromium_runtime, browser.engine) } : {}),
+    ...(row.hardware_json ? { hardware: normalizeProfileHardware(JSON.parse(row.hardware_json)) } : {}),
+    ...(row.identity_json ? { identity: normalizeProfileIdentity(JSON.parse(row.identity_json)) } : {}),
     ...(browser.firefox ? { firefox: browser.firefox } : {}),
     accId: row.acc_id ?? "",
     name: row.name ?? "",
@@ -915,6 +1190,11 @@ function rowToProfile(row: any): Profile {
     customNo: typeof row.custom_no === "string" ? row.custom_no : "",
     ua: row.ua ?? "",
     timezone: row.timezone ?? "",
+    ...(row.timezone_manual ? { timezoneManual: true } : {}),
+    ...(row.locale_manual ? { localeManual: true } : {}),
+    ...(row.block_media ? { blockMedia: true as const } : {}),
+    ...(row.display_scale >= 1 ? { displayScale: row.display_scale } : {}),
+    ...(row.locale ? { locale: row.locale } : {}),
     screenWidth: row.screen_width ?? 1920,
     screenHeight: row.screen_height ?? 1080,
     fingerprintSeed: row.fingerprint_seed,
@@ -983,6 +1263,7 @@ function rowToLaunch(row: any): LaunchInfo {
     ...(engine ? { engine } : {}),
     ...(firefoxOwner === undefined ? {} : { firefoxOwner }),
     ...(row.owner_binary_path ? { ownerBinaryPath: row.owner_binary_path } : {}),
+    ...(row.persona_json ? { persona: JSON.parse(row.persona_json) } : {}),
   } as LaunchInfo;
 }
 

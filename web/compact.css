@@ -51,7 +51,7 @@
 @media(max-width:540px) { .command-actions { width:100%; margin:0; } .command-actions .btn { flex:1; } .command-brand strong { font-size:17px; } .compact-shell .pagehead .who { display:none; } .compact-shell .filterbar { flex-wrap:wrap; } .compact-shell .filterbar .searchfield { min-width:100%; } .local-tool-heading span { flex-basis:100%; order:3; } .compact-shell .workspace-tools-menu { top:125px; } .tools-scrim { top:125px; } }
 
 /* The approved single-page layout: account roster, then three live settings cards. */
-:root:not([data-theme="dark"]) {
+:root:not([data-theme="dark"]) .compact-shell {
   --bg:#f7f7f8; --surface-sunken:#fafafb; --surface-hover:#f4f5f7;
   --ink:#22252b; --ink-soft:#4d535d; --muted:#797d86; --line:#e8e9ed; --line-soft:#f0f1f3;
   --accent:#002fa7; --accent-ink:#002fa7; --accent-fill:#002fa7;

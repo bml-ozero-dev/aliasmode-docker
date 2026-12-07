@@ -31,7 +31,7 @@ import {
   bundleHasRestorableLogin,
   bundleHasTelegramOrigin,
   bundleTabUrls,
-  bundleTelegramClient,
+  telegramHomeClient,
   parseCapturedSessionBundle,
   sessionCaptureSeed,
   type SessionCaptureSeed,
@@ -253,6 +253,8 @@ export class RemoteCoordinator {
         ...(captured.telegramClient ?? seed.telegramClient
           ? { telegramClient: captured.telegramClient ?? seed.telegramClient }
           : {}),
+        // An origin that a later capture cannot read keeps this storage.
+        ...(next.saved ? { saved: next.saved } : {}),
       });
       return bundle;
     });
@@ -915,7 +917,7 @@ export class RemoteCoordinator {
       // yet, and suppress the launcher's own startup navigation: remote mode must
       // write the hub session before the first request hits the platform.
       const { chromeArgs, startupUrls } = splitLaunchUrls(launchArgs);
-      const { ws, port } = await this.d.launcher.start(profileId, chromeArgs, {
+      const { ws, port, warning: launchWarning } = await this.d.launcher.start(profileId, chromeArgs, {
         autoNavigate: false,
         restoreLocalSession: false,
         restoreLastSession: false,
@@ -938,7 +940,7 @@ export class RemoteCoordinator {
       if (ownsWriterLease) ownsWriterLease = await this.confirmWriterOwnership(profileId, "after session restore");
       // Now that the session is in place, replace stale normal pages with the
       // bundle's saved tabs followed by explicit caller URLs.
-      const home = platformHomeUrl(profile.platform, bundleTelegramClient(bundle) ?? "a");
+      const home = platformHomeUrl(profile.platform, telegramHomeClient(bundle));
       const savedTabs = bundleTabUrls(bundle);
       const urlsToOpen = savedTabs.length > 0 || startupUrls.length > 0
         ? [...savedTabs, ...startupUrls]
@@ -956,7 +958,7 @@ export class RemoteCoordinator {
         ws,
         port,
         lockedBy,
-        warning: this.advisoryLaunches.get(profileId),
+        warning: [this.advisoryLaunches.get(profileId), launchWarning].filter(Boolean).join(" ") || undefined,
       };
     } catch (e) {
       cleanupOwnsLock &&= this.lastLeaseConfirmedAt.has(profileId);

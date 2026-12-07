@@ -20,10 +20,11 @@ import {
   type LifecycleAdmissionController,
   type LifecycleState,
 } from "./lifecycle-admission.ts";
-import { harvestCookies, parseCapturedSessionBundle, sessionCaptureSeed } from "./session.ts";
+import { harvestCookies, keepUnreadableOrigins, parseCapturedSessionBundle, sessionCaptureSeed, workerCaptureSeed } from "./session.ts";
 import { isSafeProfileId } from "./profile-id.ts";
 import type { AutomationHealthEntry } from "./remote-types.ts";
 import { SNAPSHOT_CAPTURE_WARNING } from "./session-status.ts";
+import { startNewIdentity, type NewIdentityDeps } from "./new-identity.ts";
 
 function ok(data?: unknown) {
   return Response.json({ code: 0, msg: "success", data: data ?? {} });
@@ -32,7 +33,7 @@ function fail(msg: string) {
   return Response.json({ code: -1, msg, data: {} });
 }
 
-const FIREFOX_CAPABILITIES = ["firefox-native", "cookies", "navigation", "sessions", "mcp", "scripts"] as const;
+const FIREFOX_CAPABILITIES = ["firefox-native", "cookies", "navigation", "sessions", "mcp", "scripts", "playwright"] as const;
 
 type FirefoxLaunch = { engine?: "chromium" | "firefox"; firefoxOwner?: FirefoxOwner };
 
@@ -48,11 +49,29 @@ function firefoxPublicFields() {
   return { engine: "firefox" as const, capabilities: FIREFOX_CAPABILITIES };
 }
 
+/**
+ * Firefox has no CDP. Its owner serves a Playwright server on loopback with a secret path,
+ * which clients open with `firefox.connect(ws.playwright)` (Playwright 1.58).
+ */
+async function firefoxConnectFields(launch: unknown) {
+  // The owner runs one operation at a time, so a long session capture can hold this call;
+  // the browser still runs, and the answer then simply carries no URL.
+  const owner = isFirefoxLaunch(launch) ? launch.firefoxOwner : null;
+  const result = owner
+    ? await callFirefoxOwner<{ endpoint?: unknown }>(owner, "playwright-endpoint", {}, { timeoutMs: 15_000 }).catch(() => null)
+    : null;
+  const endpoint = result?.endpoint;
+  return typeof endpoint === "string" && endpoint
+    ? { ...firefoxPublicFields(), ws: { playwright: endpoint } }
+    : firefoxPublicFields();
+}
+
 async function captureFirefoxSession(store: ProfileStore, profileId: string, owner: FirefoxOwner): Promise<boolean> {
   try {
-    const bundle = await callFirefoxOwner<string>(owner, "session-capture", {
-      captureSeed: sessionCaptureSeed(store.getSessionBundle(profileId) ?? ""),
-    });
+    const captureSeed = sessionCaptureSeed(store.getSessionBundle(profileId) ?? "");
+    const bundle = keepUnreadableOrigins(await callFirefoxOwner<string>(owner, "session-capture", {
+      captureSeed: workerCaptureSeed(captureSeed),
+    }), captureSeed.saved);
     parseCapturedSessionBundle(bundle);
     const current = store.getLaunch(profileId);
     if (isFirefoxLaunch(current) && current.firefoxOwner.generation === owner.generation) {
@@ -101,7 +120,7 @@ async function activeResponse(
 
   const launch = store.getLaunch(profileId);
   if (alive && isFirefoxEngine(launch)) {
-    return ok({ status: "Active", lifecycle: "running", ...firefoxPublicFields() });
+    return ok({ status: "Active", lifecycle: "running", ...await firefoxConnectFields(launch) });
   }
   if (alive && launch?.ws) {
     return ok({ status: "Active", lifecycle: "running", ws: { puppeteer: launch.ws, selenium: "" } });
@@ -223,12 +242,14 @@ export async function handleRequest(
     if (!store.getProfile(userId)) return fail(`no such profile: ${userId}`);
     try {
       const launchArgs = parseLaunchArgs(searchParams.get("launch_args"));
-      const { ws, port } = await launcher.start(userId, launchArgs);
-      if (isFirefoxEngine(store.getLaunch(userId)) || ws.startsWith("firefox://")) return ok(firefoxPublicFields());
+      const { ws, port, warning } = await launcher.start(userId, launchArgs);
+      const warn = warning ? { warning } : {};
+      if (isFirefoxEngine(store.getLaunch(userId)) || ws.startsWith("firefox://")) return ok({ ...await firefoxConnectFields(store.getLaunch(userId)), ...warn });
       return ok({
         ws: { puppeteer: ws, selenium: "" },
         debug_port: String(port),
         webdriver: "",
+        ...warn,
       });
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err));
@@ -297,6 +318,27 @@ export async function handleRequest(
 }
 
 /**
+ * POST { profile_id } → fresh cookies and fingerprint for one profile (see startNewIdentity).
+ * An open profile is closed, reset and opened again; `reopened` says whether it is open now.
+ */
+export async function handleNewIdentityRequest(req: Request, deps: NewIdentityDeps): Promise<Response> {
+  if (req.method !== "POST") return fail("method not allowed");
+  // A web page can post here too. It cannot send JSON without a preflight, and it names its own origin.
+  const contentType = (req.headers.get("content-type") ?? "").split(";", 1)[0]!.trim().toLowerCase();
+  if (contentType !== "application/json") return fail("content-type must be application/json");
+  if (!isAllowedHealthOrigin(req.headers.get("origin"))) return fail("non-local origin forbidden");
+  const body = (await req.json().catch(() => null)) as { profile_id?: unknown } | null;
+  const profileId = typeof body?.profile_id === "string" ? body.profile_id : "";
+  if (!profileId) return fail("missing profile_id");
+  try {
+    const { reopened, warning } = await startNewIdentity(deps, profileId);
+    return ok({ profile_id: profileId, reopened, ...(warning ? { warning } : {}) });
+  } catch (err) {
+    return fail(err instanceof Error ? err.message : String(err));
+  }
+}
+
+/**
  * True for the AdsPower browser-control routes that remote mode must NOT serve
  * locally — doing so would bypass hub session roaming and writer coordination.
  * `status` and `delete-cache` are intentionally excluded (safe to pass through).
@@ -329,6 +371,9 @@ export async function handleRemoteBrowserControl(
   try {
     if (pathname === "/api/v1/browser/start") {
       const r = await coord.open(userId, parseLaunchArgs(searchParams.get("launch_args")));
+      if (r.ok && r.ws?.startsWith("firefox://")) {
+        return ok({ ...await firefoxConnectFields(store.getLaunch(userId)), ...(r.warning ? { warning: r.warning } : {}) });
+      }
       if (r.ok) {
         return ok({
           ws: { puppeteer: r.ws, selenium: "" },
@@ -370,6 +415,9 @@ export async function handleCloudBrowserControl(
       const result = await cloudBrowser.open(userId, parseLaunchArgs(searchParams.get("launch_args")));
       if (!result.ok) return fail(result.error ?? "open failed");
       if (!result.ws || result.port === undefined) return fail("open returned no browser connection");
+      if (result.ws.startsWith("firefox://")) {
+        return ok({ ...await firefoxConnectFields(store.getLaunch(userId)), ...(result.warning ? { warning: result.warning } : {}) });
+      }
       return ok({
         ws: { puppeteer: result.ws, selenium: "" },
         debug_port: String(result.port),

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -12,14 +12,35 @@ import {
   runPlaywrightWorker,
   verifyPlaywrightRuntime,
 } from "./playwright-runtime.ts";
-import { captureSession, restoreSession } from "./playwright-worker.mjs";
+import { captureSession, operatePersistentContext, restoreSession } from "./playwright-worker.mjs";
+
+const PACKAGED_NODE = process.platform === "win32" ? "node.exe" : "node";
+
+/** Bun started under the name `node` drops process.argv[1] after --eval, so this Node is a wrapper script. */
+async function fakePackagedNode(root: string): Promise<void> {
+  await writeFile(join(root, "node", PACKAGED_NODE), `#!/bin/sh\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+}
 
 const bunAsNodeTest = process.platform === "win32" ? test.skip : test;
+
+test("Firefox and Chromium captures distinguish a closed window from a live blank page", async () => {
+  for (const nativeStorage of [true, false]) {
+    for (const urls of [[], ["about:blank"], ["https://one.example/", "https://one.example/"]]) {
+      const context = {
+        pages: () => urls.map((url) => ({ url: () => url, evaluate: async () => ({ origin: new URL(url).origin, localStorage: [] }) })),
+        cookies: async () => [],
+      };
+      const captured = JSON.parse(await captureSession({ contexts: () => [context] }, {}, { nativeStorage }));
+      expect(captured.tabs).toEqual(urls.length ? urls.filter((url) => url !== "about:blank") : undefined);
+      expect(captured.cookies).toEqual([]);
+    }
+  }
+});
 
 test("uses packaged Node bootstrap and keeps requests off argv", () => {
   const runtime = "C:\\AliasMode\\playwright";
   const command = playwrightWorkerCommand(runtime);
-  expect(command[0]).toBe(join(runtime, "node", "node.exe"));
+  expect(command[0]).toBe(join(runtime, "node", PACKAGED_NODE));
   expect(command.slice(1, 3)).toEqual(["--input-type=module", "--eval"]);
   expect(command[3]).toContain("await import");
   expect(command[4]).toBe(join(runtime, "worker.mjs"));
@@ -94,13 +115,78 @@ test("worker request uses stdin and keeps endpoint and secrets off argv", async 
       return worker;
     },
   });
-  expect(argv[0]).toBe(join(runtime, "node", "node.exe"));
+  expect(argv[0]).toBe(join(runtime, "node", PACKAGED_NODE));
   expect(argv.slice(1, 3)).toEqual(["--input-type=module", "--eval"]);
   expect(argv[4]).toBe(join(runtime, "worker.mjs"));
   expect(argv.join(" ")).not.toContain("secret");
   expect(argv.join(" ")).not.toContain("private");
   expect(argv.join(" ")).not.toContain("private-origin");
   expect(JSON.parse(input).payload).toEqual(payload);
+});
+
+/** A worker that stays alive until `finish` answers with `result`. */
+function gatedWorker(result: unknown) {
+  let finish!: () => void;
+  let resolveExit!: (code: number) => void;
+  const exited = new Promise<number>((resolve) => { resolveExit = resolve; });
+  const stdout = new ReadableStream<Uint8Array>({
+    start(controller) {
+      finish = () => {
+        controller.enqueue(new TextEncoder().encode(success(result)));
+        controller.close();
+        resolveExit(0);
+      };
+    },
+  });
+  return { worker: { stdin: { write() {}, end() {} }, stdout, stderr: textStream(""), exited, kill() {} }, finish: () => finish() };
+}
+
+test("at most eight workers run at once and later callers start in order", async () => {
+  const started: number[] = [];
+  const gates: Array<() => void> = [];
+  const runs = Array.from({ length: 10 }, (_, index) => runPlaywrightWorker<number>("page", { endpoint: "ws://browser" }, {
+    spawn() {
+      started.push(index);
+      const gated = gatedWorker(index);
+      gates.push(gated.finish);
+      return gated.worker;
+    },
+  }));
+  await Bun.sleep(5);
+  expect(started).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  gates[0]!();
+  await Bun.sleep(5);
+  expect(started).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  for (let i = 1; i < 10; i++) {
+    for (let wait = 0; wait < 100 && !gates[i]; wait++) await Bun.sleep(1);
+    gates[i]!();
+  }
+  expect(await Promise.all(runs)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+});
+
+test("a background capture is refused as busy while six workers run, without spawning", async () => {
+  const gates: Array<() => void> = [];
+  const busyWork = Array.from({ length: 6 }, () => runPlaywrightWorker("page", { endpoint: "ws://browser" }, {
+    spawn() {
+      const gated = gatedWorker(null);
+      gates.push(gated.finish);
+      return gated.worker;
+    },
+  }));
+  await Bun.sleep(5);
+  let spawned = false;
+  const background = await runPlaywrightWorker("session-capture", { endpoint: "ws://browser" }, {
+    background: true,
+    spawn() { spawned = true; return fakeWorker(success("bundle")); },
+  }).then(() => null, (error) => error);
+  expect(background).toMatchObject({ code: "busy" });
+  expect(spawned).toBe(false);
+  for (const finish of gates) finish();
+  await Promise.all(busyWork);
+  expect(await runPlaywrightWorker<string>("session-capture", { endpoint: "ws://browser" }, {
+    background: true,
+    spawn: () => fakeWorker(success("bundle")),
+  })).toBe("bundle");
 });
 
 test("worker timeout kills only the worker and waits for its exit", async () => {
@@ -226,8 +312,8 @@ bunAsNodeTest("bootstrap returns a structured error when the worker cannot load"
   const root = await mkdtemp(join(tmpdir(), "aliasmode-worker-bootstrap-"));
   try {
     await mkdir(join(root, "node"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await fakePackagedNode(root);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     const error = await runPlaywrightWorker("page", { endpoint: "ws://browser" }, {
       runtimeRoot: root,
@@ -295,7 +381,6 @@ test("native capture reads closed observed origins through storageState without 
   expect(result).toEqual({
     cookies: [],
     origins: [{ origin: "https://closed.example", localStorage: [{ name: "session", value: "fresh" }] }],
-    tabs: [],
   });
 });
 
@@ -432,12 +517,13 @@ test("native closed-origin capture restores tracked origins after storageState f
       throw new Error("storage failed");
     },
   };
-  await expect(captureSession({ contexts: () => [context] }, {
+  // An origin that the browser does not open must not stop the capture. The worker names it, and
+  // the caller keeps the storage that it saved for this origin before.
+  const captured = JSON.parse(await captureSession({ contexts: () => [context] }, {
     captureSeed: { origins: ["https://closed.example"] },
-  }, { nativeStorage: true })).rejects.toMatchObject({
-    code: "operation_failed",
-    details: { operation: "origin_storage", outcome: "failed" },
-  });
+  }, { nativeStorage: true }));
+  expect(captured.unreadableOrigins).toEqual(["https://closed.example"]);
+  expect(captured.origins.map((entry: { origin: string }) => entry.origin)).not.toContain("https://closed.example");
   expect([...origins]).toEqual([
     "https://live.example",
     "https://closed.example",
@@ -445,19 +531,49 @@ test("native closed-origin capture restores tracked origins after storageState f
   ]);
 });
 
-test("native capture fails when native origin tracking cannot scope a closed observed origin", async () => {
+test("native capture names a closed origin that native origin tracking cannot scope", async () => {
   const context = {
     pages: () => [],
     _connection: { toImpl() { return {}; } },
-    async cookies() { return []; },
+    async cookies() { return [{ name: "sid", value: "fresh", domain: ".example.com", path: "/" }]; },
     async storageState() { return { origins: [] }; },
     async newPage() { throw new Error("native capture must not create a visible page"); },
   };
-  await expect(captureSession({ contexts: () => [context] }, {
+  // An unscoped read cannot tell an empty origin from an unread one; the caller keeps the saved copy.
+  expect(JSON.parse(await captureSession({ contexts: () => [context] }, {
     captureSeed: { origins: ["https://closed.example"] },
-  }, { nativeStorage: true })).rejects.toMatchObject({
-    code: "operation_failed",
-    details: { operation: "origin_storage", outcome: "failed" },
+  }, { nativeStorage: true }))).toEqual({
+    cookies: [{ name: "sid", value: "fresh", domain: ".example.com", path: "/" }],
+    origins: [],
+    unreadableOrigins: ["https://closed.example"],
+  });
+});
+
+test("a hung origin read is bounded, starts no further read, and keeps the cookies", async () => {
+  const reads: string[] = [];
+  const page = (origin: string, hang: boolean) => ({
+    url: () => `${origin}/`,
+    async evaluate() {
+      reads.push(origin);
+      // A tab that waits on a dialog never answers.
+      if (hang) return new Promise(() => {});
+      return { origin, localStorage: [{ name: "token", value: origin }] };
+    },
+  });
+  const context = {
+    pages: () => [page("https://a-busy.example", true), page("https://b-live.example", false)],
+    async cookies() { return [{ name: "sid", value: "fresh", domain: ".example.com", path: "/" }]; },
+    async newCDPSession() { throw new Error("no CDP in this fake"); },
+  };
+  const started = Date.now();
+  const result = JSON.parse(await captureSession({ contexts: () => [context] }, {}, { originReadTimeoutMs: 50 }));
+  expect(Date.now() - started).toBeLessThan(2_000);
+  expect(reads).toEqual(["https://a-busy.example"]);
+  expect(result).toEqual({
+    cookies: [{ name: "sid", value: "fresh", domain: ".example.com", path: "/" }],
+    origins: [],
+    tabs: ["https://a-busy.example/", "https://b-live.example/"],
+    unreadableOrigins: ["https://a-busy.example", "https://b-live.example"],
   });
 });
 
@@ -471,7 +587,9 @@ test("native restore does not call Firefox CDP methods", async () => {
       await handler?.({ fulfill: async () => {} });
     },
     url: () => routeUrl,
-    async evaluate() {},
+    async waitForURL() {},
+    // The restore page loads its document with location.replace.
+    async evaluate(_script: unknown, input?: unknown) { if (typeof input === "string") await page.goto(input); },
     async close() { closed = true; },
   };
   const context = {
@@ -493,6 +611,44 @@ test("native restore does not call Firefox CDP methods", async () => {
   expect(closed).toBe(true);
 });
 
+test("native restore uses the empty first window for every origin and opens no other window", async () => {
+  let handler: ((route: { fulfill: () => Promise<void> }) => Promise<void>) | undefined;
+  let currentUrl = "about:blank";
+  const visited: string[] = [];
+  let opened = 0;
+  let closed = false;
+  const page = {
+    async goto(url: string) {
+      currentUrl = url;
+      visited.push(new URL(url).origin);
+      await handler?.({ fulfill: async () => {} });
+    },
+    async waitForURL() {},
+    url: () => currentUrl,
+    async evaluate(_script: unknown, input?: unknown) { if (typeof input === "string") await page.goto(input); },
+    async close() { closed = true; },
+  };
+  const context = {
+    pages: () => [page],
+    async newPage() { opened++; return page; },
+    async route(_url: string, value: typeof handler) { handler = value; },
+    async unroute() { handler = undefined; },
+    async clearCookies() {},
+    async addCookies() {},
+  };
+  await restoreSession({}, context, {
+    bundle: JSON.stringify({ cookies: [], origins: [
+      { origin: "https://one.example", localStorage: [{ name: "a", value: "1" }] },
+      { origin: "https://two.example", localStorage: [{ name: "b", value: "2" }] },
+    ] }),
+    urls: [],
+  }, { nativeStorage: true });
+  expect(opened).toBe(0);
+  expect(closed).toBe(false);
+  expect(visited).toEqual(["https://one.example", "https://two.example", "null"]);
+  expect(currentUrl).toBe("about:blank");
+});
+
 test("native restore applies an explicit empty localStorage capture", async () => {
   let handler: ((route: { fulfill: () => Promise<void> }) => Promise<void>) | undefined;
   let currentUrl = "about:blank";
@@ -508,7 +664,9 @@ test("native restore applies an explicit empty localStorage capture", async () =
       await handler?.({ fulfill: async () => {} });
     },
     url: () => currentUrl,
+    async waitForURL() {},
     async evaluate(script: (input: unknown) => Promise<void>, input: unknown) {
+      if (typeof input === "string") return page.goto(input);
       await runInNewContext(`(${script.toString()})(input)`, { input, localStorage });
     },
     async close() {},
@@ -527,6 +685,160 @@ test("native restore applies an explicit empty localStorage capture", async () =
   }, { nativeStorage: true });
   expect(Object.keys(localStorage)).toEqual([]);
   expect(localStorage.stale).toBeUndefined();
+});
+
+test("a Chromium restore never loads a Chrome Web Store origin and still restores the cookies", async () => {
+  // AliasMode Chromium 155 exits when a routed document loads on a Web Store origin.
+  let handler: ((route: { fulfill: () => Promise<void> }) => Promise<void>) | undefined;
+  const visited: string[] = [];
+  let cookies: unknown[] = [];
+  const makePage = () => {
+    let current = "about:blank";
+    return {
+      url: () => current,
+      async goto(url: string) { current = url; visited.push(new URL(url).origin); await handler?.({ fulfill: async () => {} }); },
+      async evaluate() {},
+      async close() {},
+    };
+  };
+  const context = {
+    pages: () => [],
+    async newPage() { return makePage(); },
+    async route(_url: string, value: typeof handler) { handler = value; },
+    async unroute() { handler = undefined; },
+    async clearCookies() {},
+    async addCookies(value: unknown[]) { cookies = value; },
+  };
+  const cookie = { name: "sid", value: "1", domain: ".example.com", path: "/" };
+  await restoreSession({}, context, {
+    bundle: JSON.stringify({ cookies: [cookie], origins: [
+      { origin: "https://chrome.google.com", localStorage: [{ name: "a", value: "1" }] },
+      { origin: "https://chromewebstore.google.com", localStorage: [] },
+      { origin: "https://example.com", localStorage: [{ name: "b", value: "2" }] },
+    ] }),
+    urls: [],
+  });
+  expect(visited).toEqual(["https://example.com"]);
+  expect(cookies).toEqual([cookie]);
+});
+
+test("a Chromium capture keeps a Chrome Web Store tab but reads no Web Store storage", async () => {
+  const page = (url: string) => ({
+    url: () => url,
+    async evaluate() { return { origin: new URL(url).origin, localStorage: [{ name: "k", value: "v" }] }; },
+  });
+  const context = {
+    pages: () => [page("https://chromewebstore.google.com/detail/x"), page("https://site.example/")],
+    async cookies() { return []; },
+  };
+  const captured = JSON.parse(await captureSession({ contexts: () => [context] }, {
+    captureSeed: { origins: ["https://chrome.google.com"] },
+  }));
+  expect(captured.origins).toEqual([{ origin: "https://site.example", localStorage: [{ name: "k", value: "v" }] }]);
+  expect(captured.tabs).toEqual(["https://chromewebstore.google.com/detail/x", "https://site.example/"]);
+  expect(captured.unreadableOrigins).toBeUndefined();
+});
+
+// Chromium shows the search engine's new tab page as chrome://newtab/, but Playwright reports the
+// address that the page loads from. The CDP target has the address that the tab shows.
+const SEARCH_NEW_TAB_URL = "https://duckduckgo.com/chrome_newtab";
+const cdpShowingNewTab = async (page: { url: () => string }) => ({
+  async send(method: string) {
+    return method === "Target.getTargetInfo"
+      ? { targetInfo: { url: page.url() === SEARCH_NEW_TAB_URL ? "chrome://newtab/" : page.url() } }
+      : {};
+  },
+  async detach() {},
+});
+
+test("a Cloud open keeps the search engine's new tab page and does not leave a blank page", async () => {
+  let handler: ((route: { fulfill: () => Promise<void> }) => Promise<void>) | undefined;
+  const events: string[] = [];
+  const makePage = (name: string, url: string) => {
+    const page = {
+      url: () => url,
+      async goto(target: string) {
+        url = target;
+        events.push(`goto ${name} ${target}`);
+        await handler?.({ fulfill: async () => {} });
+      },
+      async evaluate() {},
+      async close() { events.push(`close ${name}`); },
+    };
+    return page;
+  };
+  const pages = [makePage("new-tab", SEARCH_NEW_TAB_URL), makePage("stale", "https://stale.example/")];
+  const context = {
+    pages: () => pages,
+    async newPage() { events.push("new page"); return makePage("restore", "about:blank"); },
+    async route(_url: string, value: typeof handler) { handler = value; },
+    async unroute() { handler = undefined; },
+    async clearCookies() {},
+    async addCookies() {},
+    newCDPSession: cdpShowingNewTab,
+  };
+  // An empty Cloud session for a new profile, and a saved session with DuckDuckGo storage.
+  for (const origins of [[], [{ origin: "https://duckduckgo.com", localStorage: [{ name: "theme", value: "dark" }] }]]) {
+    events.length = 0;
+    await restoreSession({}, context, { bundle: JSON.stringify({ cookies: [], origins }), urls: [], replacePages: true });
+    expect(events.filter((event) => event.includes("new-tab"))).toEqual([]);
+    // The only new page is the one that restores the storage; no blank page replaces the new tab page.
+    expect(events.filter((event) => event === "new page")).toHaveLength(origins.length);
+    expect(events).toContain("close stale");
+  }
+});
+
+test("a Chromium capture keeps site tabs and leaves out the search engine's new tab page", async () => {
+  const page = (url: string) => ({
+    url: () => url,
+    async evaluate() { return { origin: new URL(url).origin, localStorage: [] }; },
+  });
+  const context = {
+    pages: () => [page(SEARCH_NEW_TAB_URL), page("https://site.example/")],
+    async cookies() { return []; },
+    newCDPSession: cdpShowingNewTab,
+  };
+  expect(JSON.parse(await captureSession({ contexts: () => [context] }, {}))).toEqual({
+    cookies: [],
+    origins: [{ origin: "https://site.example", localStorage: [] }],
+    tabs: ["https://site.example/"],
+  });
+});
+
+test("a Chromium capture reads a site tab's storage in an isolated world, not in the page", async () => {
+  const calls: string[] = [];
+  const page = {
+    url: () => "https://site.example/feed",
+    async evaluate() { throw new Error("capture must not run code in the page's own world"); },
+  };
+  const context = {
+    pages: () => [page],
+    async cookies() { return []; },
+    async newCDPSession() {
+      return {
+        async send(method: string, params: any) {
+          calls.push(method);
+          if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "main" } } };
+          if (method === "Page.createIsolatedWorld") {
+            expect(params).toEqual({ frameId: "main", worldName: "aliasmode-session-capture" });
+            return { executionContextId: 7 };
+          }
+          if (method === "Runtime.evaluate") {
+            expect(params.contextId).toBe(7);
+            return { result: { value: { origin: "https://site.example", localStorage: [{ name: "k", value: "v" }] } } };
+          }
+          return {};
+        },
+        async detach() { calls.push("detach"); },
+      };
+    },
+  };
+  expect(JSON.parse(await captureSession({ contexts: () => [context] }, {}))).toEqual({
+    cookies: [],
+    origins: [{ origin: "https://site.example", localStorage: [{ name: "k", value: "v" }] }],
+    tabs: ["https://site.example/feed"],
+  });
+  expect(calls).toContain("Runtime.evaluate");
 });
 
 bunAsNodeTest("worker imports all sites without replacing existing cookies and restores complete Cloud jars", async () => {
@@ -548,7 +860,7 @@ bunAsNodeTest("worker imports all sites without replacing existing cookies and r
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     const jar = join(root, "jar.json");
@@ -599,7 +911,7 @@ bunAsNodeTest("worker adds exactly one cookie without clearing the live jar", as
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -630,7 +942,7 @@ bunAsNodeTest("worker adds exactly one cookie without clearing the live jar", as
         };
       } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     await expect(runPlaywrightWorker("cookie-add", {
       endpoint: "ws://browser",
@@ -665,11 +977,11 @@ bunAsNodeTest("installed worker loads its packaged ESM dependency", async () => 
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), "export const chromium = {};\n");
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     const error = await runPlaywrightWorker("page", { endpoint: "ws://browser", connectTimeoutMs: 10 }, {
       runtimeRoot: root,
@@ -686,7 +998,7 @@ bunAsNodeTest("worker retries until the persistent context appears without creat
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -702,7 +1014,7 @@ bunAsNodeTest("worker retries until the persistent context appears without creat
         };
       } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     expect(await runPlaywrightWorker<string>("page", { endpoint: "ws://browser", kind: "user-agent", connectTimeoutMs: 2_000 }, {
       runtimeRoot: root,
@@ -718,7 +1030,7 @@ bunAsNodeTest("search provider uses the managed browser and closes only its temp
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -762,7 +1074,7 @@ bunAsNodeTest("search provider uses the managed browser and closes only its temp
         },
       };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     const executablePath = join(root, "cloakbrowser.exe");
     const executableContents = "approved CloakBrowser";
@@ -822,7 +1134,7 @@ bunAsNodeTest("profile card setup preserves a minimized browser window", async (
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -909,14 +1221,15 @@ bunAsNodeTest("profile card setup preserves a minimized browser window", async (
             }
             if (!browserDetached) throw new Error("browser CDP session was not detached");
             if (!["missing-page", "temporary"].includes(mode) && !detached) throw new Error("CDP session was not detached");
-            if (mode === "normal" && (!created || !raised)) throw new Error("visible profile card setup was incomplete");
+            if (mode === "normal" && !created) throw new Error("visible profile card setup was incomplete");
+            if (raised) throw new Error("the user's tab was activated, which focuses it");
             if (mode === "temporary" && (!created || raised)) throw new Error("temporary profile card setup was incomplete");
             if (!["normal", "temporary"].includes(mode) && (created || raised)) throw new Error("browser with unknown or minimized state was changed");
           },
         };
       } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     await expect(runPlaywrightWorker("profile-card", {
       endpoint: "ws://normal", url: "http://127.0.0.1/profile-card", connectTimeoutMs: 2_000,
@@ -955,14 +1268,14 @@ bunAsNodeTest("worker restore failures preserve operation and outcome details", 
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
       const context = { pages: () => [], async clearCookies() { throw new Error("secret"); } };
       export const chromium = { async connectOverCDP() { return { contexts: () => [context], async close() {} }; } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     const error = await runPlaywrightWorker("session-restore", {
       endpoint: "ws://browser", bundle: JSON.stringify({ cookies: [{ name: "a" }], origins: [] }), urls: [],
@@ -990,7 +1303,7 @@ bunAsNodeTest("capture failures identify connection, context, cookies, and detac
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -1031,7 +1344,7 @@ bunAsNodeTest("worker captures arbitrary web sessions, rejects malformed capture
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -1115,7 +1428,7 @@ bunAsNodeTest("worker captures arbitrary web sessions, rejects malformed capture
         return { contexts: () => [context], async close() {} };
       } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     const captured = JSON.parse(await runPlaywrightWorker<string>("session-capture", {
       endpoint: "ws://browser",
@@ -1135,15 +1448,20 @@ bunAsNodeTest("worker captures arbitrary web sessions, rejects malformed capture
       expect(malformedCookie).toMatchObject({ code: "operation_failed", details: { operation: "validation" } });
     }
 
-    for (const endpoint of ["ws://malformed-storage", "ws://internal-origin"]) {
-      const invalidOrigin = await runPlaywrightWorker("session-capture", {
-        endpoint,
-        ...(endpoint.endsWith("internal-origin")
-          ? { captureSeed: { origins: ["chrome-extension://abc"] } }
-          : {}),
-      }, { runtimeRoot: root, timeoutMs: 5_000 }).then(() => null, (failure) => failure);
-      expect(invalidOrigin).toMatchObject({ code: "operation_failed", details: { operation: "validation" } });
-    }
+    const invalidSeed = await runPlaywrightWorker("session-capture", {
+      endpoint: "ws://internal-origin",
+      captureSeed: { origins: ["chrome-extension://abc"] },
+    }, { runtimeRoot: root, timeoutMs: 5_000 }).then(() => null, (failure) => failure);
+    expect(invalidSeed).toMatchObject({ code: "operation_failed", details: { operation: "validation" } });
+    // Malformed storage of one origin leaves only that origin unread.
+    expect(JSON.parse(await runPlaywrightWorker<string>("session-capture", {
+      endpoint: "ws://malformed-storage",
+    }, { runtimeRoot: root, timeoutMs: 5_000 }))).toEqual({
+      cookies: captured.cookies,
+      origins: [],
+      tabs: captured.tabs,
+      unreadableOrigins: ["https://example.com"],
+    });
 
     expect(JSON.parse(await runPlaywrightWorker<string>("session-capture", {
       endpoint: "ws://service-worker",
@@ -1170,7 +1488,7 @@ bunAsNodeTest("worker replaces stale pages and attempts every restored tab after
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -1205,7 +1523,7 @@ bunAsNodeTest("worker replaces stale pages and attempts every restored tab after
         return { contexts: () => [context], async close() { await log("detach"); } };
       } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     const error = await runPlaywrightWorker("session-restore", {
       endpoint: "ws://browser",
@@ -1216,10 +1534,11 @@ bunAsNodeTest("worker replaces stale pages and attempts every restored tab after
     expect(error).toMatchObject({ details: { operation: "navigation", outcome: "failed" } });
 
     const events = (await Bun.file(join(root, "events.log")).text()).trim().split("\n");
-    expect(events.filter((event) => event.startsWith("goto:"))).toEqual([
+    // The tabs load at the same time, so their log lines can land in any order.
+    expect(events.filter((event) => event.startsWith("goto:")).sort()).toEqual([
+      "goto:https://fails.example/",
       "goto:https://fails.example/",
       "goto:https://ok.example/",
-      "goto:https://fails.example/",
     ]);
     expect(events).toContain("close:stale");
     expect(events).toContain("close:extra-blank");
@@ -1240,7 +1559,7 @@ bunAsNodeTest("worker reuses startup pages and removes only the exact first-run 
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -1288,7 +1607,7 @@ bunAsNodeTest("worker reuses startup pages and removes only the exact first-run 
         return { contexts: () => [context], async close() { await log("detach"); } };
       } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     await expect(runPlaywrightWorker("session-restore", {
       endpoint: "ws://browser",
@@ -1336,12 +1655,12 @@ bunAsNodeTest("worker reuses startup pages and removes only the exact first-run 
   }
 });
 
-bunAsNodeTest("worker fails closed on Telegram IndexedDB reads and applies empty tombstones", async () => {
+bunAsNodeTest("worker leaves Telegram unread when its IndexedDB read fails and applies empty tombstones", async () => {
   const root = await mkdtemp(join(tmpdir(), "aliasmode-worker-telegram-tombstone-"));
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -1401,12 +1720,16 @@ bunAsNodeTest("worker fails closed on Telegram IndexedDB reads and applies empty
         return { contexts: () => [context], async close() {} };
       } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
-    const captureError = await runPlaywrightWorker("session-capture", {
+    // A capture without Telegram's login storage would log Telegram out: the origin stays unread,
+    // and the caller keeps the storage that it saved for it.
+    expect(JSON.parse(await runPlaywrightWorker<string>("session-capture", {
       endpoint: "ws://capture",
-    }, { runtimeRoot: root, timeoutMs: 5_000 }).then(() => null, (failure) => failure);
-    expect(captureError).toMatchObject({ code: "operation_failed" });
+    }, { runtimeRoot: root, timeoutMs: 5_000 }))).toMatchObject({
+      origins: [],
+      unreadableOrigins: ["https://web.telegram.org"],
+    });
 
     await expect(runPlaywrightWorker("session-restore", {
       endpoint: "ws://restore",
@@ -1429,7 +1752,7 @@ bunAsNodeTest("worker captures current localStorage for a closed known origin", 
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -1509,7 +1832,7 @@ bunAsNodeTest("worker captures current localStorage for a closed known origin", 
         },
       }; } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     const captured = JSON.parse(await runPlaywrightWorker<string>("session-capture", {
       endpoint: "ws://browser",
@@ -1534,7 +1857,7 @@ bunAsNodeTest("worker proves hidden target identity through marker collisions an
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -1704,7 +2027,7 @@ bunAsNodeTest("worker proves hidden target identity through marker collisions an
         };
       } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     expect(JSON.parse(await runPlaywrightWorker<string>("session-capture", {
       endpoint: "ws://supported",
@@ -1714,33 +2037,29 @@ bunAsNodeTest("worker proves hidden target identity through marker collisions an
       origins: ["https://a.example", "https://b.example"].map((origin) => ({
         origin, localStorage: [{ name: "token", value: origin }],
       })),
-      tabs: [],
     });
     expect(JSON.parse(await runPlaywrightWorker<string>("session-capture", {
       endpoint: "ws://empty",
-    }, { runtimeRoot: root, timeoutMs: 5_000 }))).toEqual({ cookies: [], origins: [], tabs: [] });
+    }, { runtimeRoot: root, timeoutMs: 5_000 }))).toEqual({ cookies: [], origins: [] });
     expect(JSON.parse(await runPlaywrightWorker<string>("session-capture", {
       endpoint: "ws://cleanup",
       captureSeed: { origins: ["https://closed.example"] },
     }, { runtimeRoot: root, timeoutMs: 5_000 }))).toEqual({
       cookies: [],
       origins: [{ origin: "https://closed.example", localStorage: [{ name: "token", value: "https://closed.example" }] }],
-      tabs: [],
     });
 
     const modes = [
       "unsupported", "unparseable", "wrong-id", "wrong-type", "wrong-url",
       "target-error", "attached-window", "window-error",
     ];
+    // A hidden page that cannot start, load or read leaves the origin unread; the capture goes on.
+    const unread = { cookies: [], origins: [], unreadableOrigins: ["https://closed.example"] };
     for (const mode of modes) {
-      const error = await runPlaywrightWorker("session-capture", {
+      expect(JSON.parse(await runPlaywrightWorker<string>("session-capture", {
         endpoint: `ws://${mode}`,
         captureSeed: { origins: ["https://closed.example"] },
-      }, { runtimeRoot: root, timeoutMs: 5_000 }).then(() => null, (failure) => failure);
-      expect(error).toMatchObject({
-        code: "operation_failed",
-        details: { operation: mode === "unsupported" ? "hidden_target_unsupported" : "hidden_target" },
-      });
+      }, { runtimeRoot: root, timeoutMs: 5_000 }))).toEqual(unread);
       const logFile = Bun.file(join(root, `${mode}.log`));
       const events = await logFile.exists() ? (await logFile.text()).trim().split("\n") : [];
       if (["unsupported", "unparseable"].includes(mode)) expect(events).not.toContain("create");
@@ -1753,13 +2072,12 @@ bunAsNodeTest("worker proves hidden target identity through marker collisions an
       expect(events).not.toContain("newPage");
     }
     for (const operation of ["navigation", "origin_storage"]) {
-      const error = await runPlaywrightWorker("session-capture", {
+      const captured = await runPlaywrightWorker<string>("session-capture", {
         endpoint: `ws://${operation}`,
         captureSeed: { origins: ["https://closed.example"] },
-      }, { runtimeRoot: root, timeoutMs: 5_000 }).then(() => null, (failure) => failure);
-      expect(error).toMatchObject({ code: "operation_failed", details: { operation, outcome: "failed" } });
-      expect(JSON.stringify(error)).not.toContain("private");
-      expect(error.message).not.toContain("private");
+      }, { runtimeRoot: root, timeoutMs: 5_000 });
+      expect(JSON.parse(captured)).toEqual(unread);
+      expect(captured).not.toContain("private");
       const events = (await Bun.file(join(root, `${operation}.log`)).text()).trim().split("\n");
       expect(events).toContain("target-close");
       expect(events).toContain("browser-detach");
@@ -1774,7 +2092,7 @@ bunAsNodeTest("worker preserves Telegram direct-CDP allowlists through a hidden 
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -1783,6 +2101,8 @@ bunAsNodeTest("worker preserves Telegram direct-CDP allowlists through a hidden 
       let routeHandler;
       let storageDetached = false;
       let browserDetached = false;
+      let signedIn = false;
+      let openTabsOnly = false;
       const context = {
         pages: () => hiddenPage ? [anchor, hiddenPage] : [anchor],
         async route(_url, handler) { routeHandler = handler; },
@@ -1798,7 +2118,7 @@ bunAsNodeTest("worker preserves Telegram direct-CDP allowlists through a hidden 
                 return { targetInfo: { targetId: "hidden-target", type: "other" } };
               }
               if (["Network.enable", "Network.setBypassServiceWorker", "DOMStorage.enable", "IndexedDB.enable"].includes(method)) return {};
-              if (method === "DOMStorage.getDOMStorageItems") return { entries: [["theme", "dark"]] };
+              if (method === "DOMStorage.getDOMStorageItems") return { entries: signedIn ? [["dc2_auth_key", '"key"']] : [["theme", "dark"]] };
               if (method === "IndexedDB.requestDatabaseNames") return { databaseNames: ["cache-db", "tt-passcode"] };
               if (method === "IndexedDB.requestDatabase") return {
                 databaseWithObjectStores: {
@@ -1807,8 +2127,10 @@ bunAsNodeTest("worker preserves Telegram direct-CDP allowlists through a hidden 
                   objectStores: ["store", "cache"].map((name) => ({ name, keyPath: { type: "null" }, autoIncrement: false, indexes: [] })),
                 },
               };
+              // Chromium 146 and 155 answer "Could not get index" to an empty index name.
+              if (method === "IndexedDB.requestData" && "indexName" in params) throw new Error("Protocol error (IndexedDB.requestData): Could not get index");
               if (method === "IndexedDB.requestData") return {
-                objectStoreDataEntries: [
+                objectStoreDataEntries: signedIn ? [] : [
                   { primaryKey: { value: "sessionEncrypted" }, value: { objectId: "session-value" } },
                   { primaryKey: { value: "globalEncrypted" }, value: { objectId: "global-value" } },
                 ],
@@ -1829,6 +2151,7 @@ bunAsNodeTest("worker preserves Telegram direct-CDP allowlists through a hidden 
           if (method === "Target.getTargetInfo") return { targetInfo: { targetId: params.targetId, type: "other", url: "about:blank#__aliasmode_hidden_capture__" } };
           if (method === "Browser.getWindowForTarget") throw new Error("Protocol error (Browser.getWindowForTarget): Browser window not found");
           if (method === "Target.closeTarget") { hiddenPage = undefined; return { success: true }; }
+          if (openTabsOnly) throw new Error("an open-tab capture created a temporary page");
           if (method !== "Target.createTarget" || params.url !== "about:blank#__aliasmode_hidden_capture__"
             || params.browserContextId !== undefined || params.background !== true || params.hidden !== true
             || process.env.PW_CHROMIUM_ATTACH_TO_OTHER !== "1") {
@@ -1848,18 +2171,21 @@ bunAsNodeTest("worker preserves Telegram direct-CDP allowlists through a hidden 
         },
         async detach() { browserDetached = true; },
       };
-      export const chromium = { async connectOverCDP() { return {
+      export const chromium = { async connectOverCDP(endpoint) {
+        signedIn = endpoint === "ws://signed-in";
+        openTabsOnly = endpoint === "ws://open-tabs-only";
+        return {
         contexts: () => [context],
         async newBrowserCDPSession() { return browserCdp; },
         async close() {
-          if (hiddenPage || routeHandler || !storageDetached || !browserDetached
+          if (hiddenPage || routeHandler || (!openTabsOnly && (!storageDetached || !browserDetached))
             || process.env.PW_CHROMIUM_ATTACH_TO_OTHER !== undefined) {
             throw new Error("hidden storage target cleanup was incomplete");
           }
         },
       }; } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     const captured = JSON.parse(await runPlaywrightWorker<string>("session-capture", {
       endpoint: "ws://browser",
@@ -1887,6 +2213,21 @@ bunAsNodeTest("worker preserves Telegram direct-CDP allowlists through a hidden 
       tabs: [],
       telegramClient: "a",
     });
+    // A normal login is in localStorage, so a closed Telegram origin carries no IndexedDB, as a live page does.
+    const signedIn = JSON.parse(await runPlaywrightWorker<string>("session-capture", {
+      endpoint: "ws://signed-in",
+      captureSeed: { origins: ["https://web.telegram.org"], telegramClient: "a" },
+    }, { runtimeRoot: root, timeoutMs: 5_000 }));
+    expect(signedIn.origins).toEqual([{
+      origin: "https://web.telegram.org",
+      localStorage: [{ name: "dc2_auth_key", value: '"key"' }],
+    }]);
+    // A storage-triggered checkpoint skips an origin without an open tab; the caller keeps its saved copy.
+    const openTabs = JSON.parse(await runPlaywrightWorker<string>("session-capture", {
+      endpoint: "ws://open-tabs-only",
+      captureSeed: { origins: ["https://web.telegram.org"], openTabsOnly: true },
+    }, { runtimeRoot: root, timeoutMs: 5_000 }));
+    expect(openTabs.origins).toEqual([]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1897,7 +2238,7 @@ bunAsNodeTest("worker falls back safely when a live page changes origin during c
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -1973,7 +2314,7 @@ bunAsNodeTest("worker falls back safely when a live page changes origin during c
         },
       }; } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
     expect(JSON.parse(await runPlaywrightWorker<string>("session-capture", {
       endpoint: "ws://browser",
@@ -1987,12 +2328,12 @@ bunAsNodeTest("worker falls back safely when a live page changes origin during c
   }
 });
 
-bunAsNodeTest("worker rejects capture when an attached Telegram page cannot be read", async () => {
+bunAsNodeTest("worker leaves an attached Telegram page unread when it cannot be read", async () => {
   const root = await mkdtemp(join(tmpdir(), "aliasmode-worker-telegram-capture-"));
   try {
     await mkdir(join(root, "node"), { recursive: true });
     await mkdir(join(root, "node_modules", "playwright-core"), { recursive: true });
-    await symlink(process.execPath, join(root, "node", "node.exe"));
+    await fakePackagedNode(root);
     await writeFile(join(root, "worker.mjs"), await Bun.file(join(import.meta.dir, "playwright-worker.mjs")).text());
     await writeFile(join(root, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.58.2", type: "module" }));
     await writeFile(join(root, "node_modules", "playwright-core", "index.mjs"), `
@@ -2000,12 +2341,17 @@ bunAsNodeTest("worker rejects capture when an attached Telegram page cannot be r
       const context = { async storageState() { return { cookies: [], origins: [] }; }, pages: () => [page] };
       export const chromium = { async connectOverCDP() { return { contexts: () => [context], async close() {} }; } };
     `);
-    await chmod(join(root, "node", "node.exe"), 0o755);
+    await chmod(join(root, "node", PACKAGED_NODE), 0o755);
 
-    const error = await runPlaywrightWorker("session-capture", {
+    expect(JSON.parse(await runPlaywrightWorker<string>("session-capture", {
       endpoint: "ws://browser",
-    }, { runtimeRoot: root, timeoutMs: 5_000 }).then(() => null, (failure) => failure);
-    expect(error).toMatchObject({ code: "operation_failed" });
+    }, { runtimeRoot: root, timeoutMs: 5_000 }))).toEqual({
+      cookies: [],
+      origins: [],
+      tabs: ["https://web.telegram.org/a/"],
+      telegramClient: "a",
+      unreadableOrigins: ["https://web.telegram.org"],
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -2032,7 +2378,7 @@ test("loads the installed Playwright ESM entrypoint", async () => {
     }));
     await writeFile(join(packageRoot, "index.mjs"), "export const chromium = {};");
     await mkdir(join(root, "node"));
-    await writeFile(join(root, "node", "node.exe"), "node");
+    await writeFile(join(root, "node", PACKAGED_NODE), "node");
     await writeFile(join(root, "worker.mjs"), "worker");
 
     await verifyPlaywrightRuntime(root);
@@ -2061,4 +2407,66 @@ test("rejects an installed runtime without its ESM entrypoint", async () => {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("Firefox opens saved tabs in the window of the empty first page, not in new windows", async () => {
+  const visits: string[] = [];
+  const openers: string[] = [];
+  let windowsOpened = 0;
+  let front = "";
+  let resolveTab: ((page: unknown) => void) | undefined;
+  const makePage = (name: string, url: string) => {
+    const page = {
+      url: () => url,
+      async goto(target: string) { url = target; visits.push(`${name} ${target}`); },
+      // A page opens the next tab with window.open.
+      async evaluate() { openers.push(name); resolveTab?.(makePage(`tab${openers.length}`, "about:blank")); },
+      async bringToFront() { front = name; },
+      async close() {},
+    };
+    return page;
+  };
+  const first = makePage("first", "about:blank");
+  const context = {
+    pages: () => [first],
+    async newPage() { windowsOpened++; return makePage("window", "about:blank"); },
+    waitForEvent: () => new Promise((resolve) => { resolveTab = resolve; }),
+  };
+  await operatePersistentContext({}, context, "navigate", {
+    urls: ["https://one.example/", "https://two.example/", "https://one.example/"],
+    replacePages: true,
+  });
+  expect(windowsOpened).toBe(0);
+  // Each tab opens from the tab before it, so the tab strip keeps the saved order.
+  expect(openers).toEqual(["first", "tab1"]);
+  expect(visits).toEqual(["first https://one.example/", "tab1 https://two.example/", "tab2 https://one.example/"]);
+  expect(front).toBe("first");
+});
+
+test("Firefox opens a page beside the open tabs and shows it, leaving them untouched", async () => {
+  const visits: string[] = [];
+  const openers: string[] = [];
+  const closed: string[] = [];
+  let windowsOpened = 0;
+  let front = "";
+  let resolveTab: ((page: unknown) => void) | undefined;
+  const makePage = (name: string, url: string) => ({
+    url: () => url,
+    async goto(target: string) { url = target; visits.push(`${name} ${target}`); },
+    async evaluate() { openers.push(name); resolveTab?.(makePage(`tab${openers.length}`, "about:blank")); },
+    async bringToFront() { front = name; },
+    async close() { closed.push(name); },
+  });
+  const open = [makePage("first", "https://example.com/"), makePage("second", "https://example.org/")];
+  const context = {
+    pages: () => open,
+    async newPage() { windowsOpened++; return makePage("window", "about:blank"); },
+    waitForEvent: () => new Promise((resolve) => { resolveTab = resolve; }),
+  };
+  await operatePersistentContext({}, context, "navigate", { urls: ["https://aliasmode.com/check/"], replacePages: false });
+  expect(windowsOpened).toBe(0);
+  expect(closed).toEqual([]);
+  expect(openers).toEqual(["second"]);
+  expect(visits).toEqual(["tab1 https://aliasmode.com/check/"]);
+  expect(front).toBe("tab1");
 });

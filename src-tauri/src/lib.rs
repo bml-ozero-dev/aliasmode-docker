@@ -4,7 +4,9 @@ mod releases;
 mod runtime_descriptor;
 mod shutdown;
 mod sidecar;
+mod tray;
 mod update_attempt;
+mod update_download;
 
 use credentials::{credential_delete, credential_get, credential_set, CredentialOrigin};
 use rand::random;
@@ -28,7 +30,9 @@ use tauri_plugin_shell::ShellExt;
 
 const IMPORT_RESTRICTION: &str = "Windows DPAPI protects persisted browser secrets, so this import works only for the same Windows machine and account. Persisted persona fields are preserved, but runtime or browser differences can change the account-visible fingerprint.";
 
-const ALLOWED_EXTERNAL_URLS: [&str; 8] = [
+const ALLOWED_EXTERNAL_URLS: [&str; 10] = [
+    "https://aliasmode.com/support/",
+    "https://aliasmode.com/supporters/",
     "https://aliasmode.com/terms/",
     "https://aliasmode.com/privacy/",
     "https://aliasmode.com/acceptable-use/",
@@ -54,6 +58,63 @@ fn windows_acceptance_browser_args(enabled: bool, debug_port: Option<&str>) -> O
 
 fn allowed_external_url(url: &str) -> bool {
     ALLOWED_EXTERNAL_URLS.contains(&url)
+        || proxy_offer_url(url)
+        || stripe_checkout_url(url)
+        || nobleproxy_handoff_url(url)
+        || services_go_url(url)
+}
+
+/// A Visit button on the Services page opens aliasmode.com/go/<slug>, which counts the click and redirects.
+/// Only lowercase letters, digits and hyphens in the slug, with no query and no fragment.
+fn services_go_url(url: &str) -> bool {
+    let Some(slug) = url.strip_prefix("https://aliasmode.com/go/") else {
+        return false;
+    };
+    (1..=64).contains(&slug.len())
+        && !slug.starts_with('-')
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// "Manage on NobleProxy" opens the short-lived sign-in link that AliasMode Cloud got from NobleProxy.
+/// Only this exact form: one `h` token of URL-safe characters, no other parameter and no fragment.
+fn nobleproxy_handoff_url(url: &str) -> bool {
+    let Some(token) = url.strip_prefix("https://nobleproxy.com/continue/aliasmode?h=") else {
+        return false;
+    };
+    token.len() >= 20
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// A wallet top-up by card opens the Stripe Checkout page that AliasMode Cloud created.
+/// Only that host, with plain path and fragment characters, so no query can redirect elsewhere.
+fn stripe_checkout_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://checkout.stripe.com/") else {
+        return false;
+    };
+    (1..=2000).contains(&rest.len())
+        && rest
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/_-.#%=+~".contains(&byte))
+}
+
+/// The proxy offer link can name the button that was clicked, a quantity and the app language.
+fn proxy_offer_url(url: &str) -> bool {
+    let Some(query) = url.strip_prefix("https://nobleproxy.com/t/aliasmode?") else {
+        return false;
+    };
+    query.split('&').all(|pair| {
+        pair.split_once('=').is_some_and(|(key, value)| {
+            matches!(key, "src" | "qty" | "lang")
+                && (1..=32).contains(&value.len())
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    })
 }
 
 #[allow(deprecated)]
@@ -206,6 +267,53 @@ fn present_import_result(app: &tauri::AppHandle, ok: bool, message: &str) {
         .blocking_show();
 }
 
+/// Brings the browser window of `pid` to the front on Windows. Firefox's own raise only restores
+/// a minimized window, and Windows lets only the active app move another app's window forward;
+/// this app is active while the user clicks "Bring to front".
+#[tauri::command]
+fn raise_window(pid: u32) {
+    #[cfg(windows)]
+    {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            SetForegroundWindow, ShowWindow, GW_OWNER, SW_RESTORE,
+        };
+        struct Search {
+            pid: u32,
+            found: Option<HWND>,
+        }
+        // Windows lists top-level windows front to back, so the first match is the one last used.
+        unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
+            // SAFETY: `data` points at the Search below for the whole EnumWindows call.
+            let search = unsafe { &mut *(data.0 as *mut Search) };
+            let mut owner = 0;
+            unsafe { GetWindowThreadProcessId(window, Some(&mut owner as *mut u32)) };
+            let owned = unsafe { GetWindow(window, GW_OWNER) }.is_ok();
+            if owner == search.pid && unsafe { IsWindowVisible(window) }.as_bool() && !owned {
+                search.found = Some(window);
+                return false.into();
+            }
+            true.into()
+        }
+        let mut search = Search { pid, found: None };
+        // SAFETY: the callback reads `search` only during this call.
+        let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
+        if let Some(window) = search.found {
+            // SAFETY: plain Win32 calls on a window handle that EnumWindows returned.
+            unsafe {
+                if IsIconic(window).as_bool() {
+                    let _ = ShowWindow(window, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(window);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -268,6 +376,8 @@ mod tests {
     #[test]
     fn allows_only_explicit_external_pages() {
         for url in [
+            "https://aliasmode.com/support/",
+            "https://aliasmode.com/supporters/",
             "https://aliasmode.com/terms/",
             "https://aliasmode.com/privacy/",
             "https://aliasmode.com/acceptable-use/",
@@ -276,6 +386,16 @@ mod tests {
             "https://github.com/aliasmode/aliasmode",
             "https://xreacher.com/",
             "https://xreacher.com/?utm_source=aliasmode&utm_medium=app&utm_campaign=outreach&utm_content=profile-editor",
+            "https://nobleproxy.com/t/aliasmode?src=sidebar-cart",
+            "https://nobleproxy.com/t/aliasmode?src=proxies-no-proxy&qty=12",
+            "https://nobleproxy.com/t/aliasmode?src=profile-dialog&lang=zh-CN",
+            "https://nobleproxy.com/t/aliasmode?src=import-no-proxy&qty=3&lang=ru-RU",
+            "https://checkout.stripe.com/c/pay/cs_test_a1B2c3D4e5#fidkdWxOYHwnPyd1blpxYHZxWjA0SmZ%2FPWBWfQ%3D%3D",
+            "https://checkout.stripe.com/g/pay/cs_live_a1jR9tbRvftQTDnmkkEdu4o1ARCgIj9J3DTTo8l00zJaV7fDtKOBAig94s#fidkIqPtHjp%2FJquzcfcZx1PosH%2Bk1gj53e5bB%2FYEU9Qeax5zomqD%2BbPa6YlsAE%2BmL8aLtkhyX%3DK4spAcpw7fMm%2Bbs9vYnQYSD%2FwifHdJs%2BCcwEWQ5Ke%2Bl41LGRZa0Bt1%3DgVgfpLfu%2FzO89tc6XiCHUD%3DS5R5GSWN12T3%2B3Aqr9O%2FIhWPKNwrb%3DiJ2AdzHwM%2FZMNWNVJgF%3Da3J29nmKI%2BWnnH9Xl4iUX5%2BS5tRschFC3YGY%2F6XLgHVx7O5pQeG%2FCB%3D%3D",
+            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09",
+            "https://nobleproxy.com/continue/aliasmode?h=hJ8kQ2mN5pR7sT9vW1xY3zA6bC8dE0fG",
+            "https://aliasmode.com/go/nobleproxy",
+            "https://aliasmode.com/go/sms-activate-2",
         ] {
             assert!(allowed_external_url(url));
         }
@@ -288,9 +408,50 @@ mod tests {
             "http://nobleproxy.com/t/aliasmode",
             "https://nobleproxy.com/t/aliasmode/",
             "https://nobleproxy.com/t/aliasmode?source=app",
+            "https://nobleproxy.com/t/aliasmode?",
+            "https://nobleproxy.com/t/aliasmode?src=",
+            "https://nobleproxy.com/t/aliasmode?src=sidebar-cart&next=https://example.com",
+            "https://nobleproxy.com/t/aliasmode?src=a%2Fb",
+            "https://nobleproxy.com/t/aliasmode?src=sidebar-cart#fragment",
+            "https://nobleproxy.com/t/aliasmode/?src=sidebar-cart",
+            "https://nobleproxy.com/t/other?src=sidebar-cart",
             "https://nobleproxy.com/t/another-campaign",
             "https://example.com/t/aliasmode",
             "https://xreacher.com/?utm_source=aliasmode&utm_medium=app&utm_campaign=outreach&utm_content=profile-editor&profile=example",
+            "https://checkout.stripe.com/",
+            "http://checkout.stripe.com/c/pay/cs_test_a1",
+            "https://checkout.stripe.com.example.com/c/pay/cs_test_a1",
+            "https://checkout.stripe.com@example.com/c/pay/cs_test_a1",
+            "https://checkout.stripe.com/c/pay/cs_test_a1?redirect=https://example.com",
+            "https://checkout.stripe.com/c/pay/cs test",
+            "https://checkout.stripe.com/c/pay/cs_test\\@example.com",
+            "https://dashboard.stripe.com/c/pay/cs_test_a1",
+            "https://stripe.com/c/pay/cs_test_a1",
+            "https://nobleproxy.com/continue/aliasmode?h=",
+            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz0",
+            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09&next=https://example.com",
+            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09#fragment",
+            "https://nobleproxy.com/continue/aliasmode?next=x&h=Ab3_x-Yz09Ab3_x-Yz09",
+            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09%2F",
+            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09.Ab3_x-Yz09",
+            "https://nobleproxy.com/continue/aliasmode/?h=Ab3_x-Yz09Ab3_x-Yz09",
+            "https://nobleproxy.com/continue/other?h=Ab3_x-Yz09Ab3_x-Yz09",
+            "http://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09",
+            "https://nobleproxy.com.example.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09",
+            "https://nobleproxy.com@example.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09",
+            "https://app.nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09",
+            "https://aliasmode.com/go/",
+            "https://aliasmode.com/go/-nobleproxy",
+            "https://aliasmode.com/go/NobleProxy",
+            "https://aliasmode.com/go/nobleproxy/",
+            "https://aliasmode.com/go/nobleproxy?next=https://example.com",
+            "https://aliasmode.com/go/nobleproxy#fragment",
+            "https://aliasmode.com/go/a%2Fb",
+            "https://aliasmode.com/go/../terms/",
+            "http://aliasmode.com/go/nobleproxy",
+            "https://cloud.aliasmode.com/go/nobleproxy",
+            "https://aliasmode.com.example.com/go/nobleproxy",
+            "https://aliasmode.com@example.com/go/nobleproxy",
         ] {
             assert!(!allowed_external_url(url));
         }
@@ -356,6 +517,12 @@ mod tests {
 }
 
 pub fn run() {
+    // WebKitGTK's DMA-BUF renderer shows an empty window with several graphics drivers
+    // (NVIDIA in particular). The dashboard needs no GPU path.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
     let background = background_requested(std::env::args_os());
     let update_relaunch = update_attempt::parse_relaunch_argument(std::env::args_os().skip(1));
     let import_request = parse_cloakpit_import_args(std::env::args_os().skip(1));
@@ -382,9 +549,12 @@ pub fn run() {
             credential_get,
             credential_set,
             credential_delete,
+            raise_window,
             runtime_descriptor::agent_runtime_ready,
             runtime_descriptor::script_capability,
             shutdown::restart_after_mode_change,
+            tray::get_close_to_tray,
+            tray::set_close_to_tray,
             releases::check_for_updates,
             releases::last_update_result,
             releases::update_now,
@@ -428,11 +598,11 @@ pub fn run() {
             }
             fs::create_dir_all(data_dir.join("profiles"))?;
             fs::create_dir_all(data_dir.join("inbox"))?;
+            #[cfg(not(windows))]
+            credentials::set_secret_dir(&data_dir);
 
             let resource_dir = app.path().resource_dir()?;
-            let mut browser = browser::verify_browser_resource(&resource_dir).map_err(boxed)?;
             let mut firefox = browser::verify_firefox_resource(&resource_dir).map_err(boxed)?;
-            browser.executable = cli_compatible_windows_path(&browser.executable);
             firefox.executable = cli_compatible_windows_path(&firefox.executable);
             let playwright_runtime = cli_compatible_windows_path(
                 &resource_dir
@@ -448,7 +618,11 @@ pub fn run() {
                 .join("node_modules")
                 .join("playwright-core")
                 .join("package.json");
-            let node_executable = playwright_runtime.join("node").join("node.exe");
+            let node_executable = playwright_runtime.join("node").join(if cfg!(windows) {
+                "node.exe"
+            } else {
+                "node"
+            });
             let worker_script = playwright_runtime.join("worker.mjs");
             let firefox_worker_script = playwright_runtime.join("firefox-worker.mjs");
             let playwright_worker_script = playwright_runtime.join("playwright-worker.mjs");
@@ -481,7 +655,11 @@ pub fn run() {
                 let helper = std::env::current_exe()?
                     .parent()
                     .ok_or_else(|| boxed("AliasMode installation directory is unavailable"))?
-                    .join("aliasmode-mcp.exe");
+                    .join(if cfg!(windows) {
+                        "aliasmode-mcp.exe"
+                    } else {
+                        "aliasmode-mcp"
+                    });
                 if !helper.is_file() {
                     return Err(boxed("installed AliasMode agent helper is unavailable"));
                 }
@@ -492,7 +670,6 @@ pub fn run() {
             let (sidecar, port) = tauri::async_runtime::block_on(sidecar::launch_and_verify(
                 &handle,
                 &data_dir,
-                &browser,
                 &firefox,
                 &playwright_runtime,
                 &nonce,
@@ -518,6 +695,7 @@ pub fn run() {
             let origin = format!("http://127.0.0.1:{port}");
             app.manage(CredentialOrigin(origin.clone()));
             app.manage(sidecar.clone());
+            app.manage(tray::TrayState::new(&data_dir));
             if let Err(error) = app.add_capability(
                 CapabilityBuilder::new(format!("loopback-{port}"))
                     .local(false)
@@ -526,13 +704,16 @@ pub fn run() {
                     .permission("allow-credential-bridge")
                     .permission("allow-runtime-ready")
                     .permission("allow-script-capability")
-                    .permission("allow-update-bridge"),
+                    .permission("allow-update-bridge")
+                    .permission("allow-raise-window")
+                    .permission("allow-close-to-tray"),
             ) {
                 return Err(error.into());
             }
 
             let allowed_port = port;
             let shell_handle = handle.clone();
+            let navigation_shell_handle = handle.clone();
             let url = format!("{origin}/")
                 .parse()
                 .map_err(|error| boxed(format!("invalid sidecar URL: {error}")))?;
@@ -584,6 +765,12 @@ pub fn run() {
             };
             let window = match webview_builder
                 .on_navigation(move |url| {
+                    // WKWebView asks this rule before it asks for a new window, and a refusal
+                    // here ends the click. So on macOS the allowed outside links open from here.
+                    if cfg!(target_os = "macos") && allowed_external_url(url.as_str()) {
+                        open_external_url(&navigation_shell_handle, url.as_str());
+                        return false;
+                    }
                     (url.scheme() == "http"
                         && url.host_str() == Some("127.0.0.1")
                         && url.port() == Some(allowed_port))
@@ -603,6 +790,7 @@ pub fn run() {
                 Err(error) => return Err(error.into()),
             };
 
+            tray::install(app.handle());
             shutdown::install_close_handler(app.handle().clone(), window.clone(), sidecar, origin);
             if app.state::<RevealRequested>().0.load(Ordering::Acquire) {
                 let _ = window.show();
@@ -626,11 +814,27 @@ pub fn run() {
         tauri::RunEvent::ExitRequested {
             code: Some(code), ..
         } => exit_code.store(code, Ordering::Release),
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => {
+            if let Some(window) = app.get_webview_window("main") {
+                tray::show_window(&window);
+            }
+        }
         tauri::RunEvent::Exit => {
             if let Some(runtime) = app.try_state::<runtime_descriptor::RuntimeDescriptorState>() {
                 let _ = runtime.remove_owned();
             }
             if let Some(sidecar) = app.try_state::<sidecar::SidecarSupervisor>() {
+                // Cmd+Q, the Dock's Quit and a Linux desktop session end the app without
+                // a close request, so save sessions and close browsers here before the
+                // sidecar stops.
+                #[cfg(not(windows))]
+                let _ = tauri::async_runtime::block_on(shutdown::graceful_sidecar_cleanup(
+                    sidecar.inner(),
+                ));
                 let _ = sidecar.kill_owned();
             }
         }

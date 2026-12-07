@@ -23,6 +23,7 @@
 import { parseExport, decodeText, splitRecords } from "./parse.ts";
 import { ProfileStore } from "./store.ts";
 import { Launcher, readSnapshotChildBounded } from "./launcher.ts";
+import { linuxChromiumSandboxBlocked } from "./aliasmode-chromium.ts";
 import { AutofillBridge } from "./autofill-bridge.ts";
 import {
   defaultPlaywrightRuntimeRoot,
@@ -66,6 +67,7 @@ import { encodePortableProfile } from "./portable-profile.ts";
 import { createFirefoxProfileConfig } from "./firefox-config.ts";
 import type { Profile, ProfileEngine } from "./types.ts";
 import { SupabaseAuthClient } from "./supabase-auth.ts";
+import { systemProxyFetch } from "./system-proxy.ts";
 import { runDiagnostics } from "./diagnose.ts";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -78,6 +80,7 @@ import { installFirefox } from "./firefox-install.ts";
 import { applySourceRuntime, setupSourceRuntime } from "./source-runtime.ts";
 import { resolveEgressEndpoints } from "./egress.ts";
 import { ALIASMODE_VERSION } from "./version.ts";
+import { waitForHostGpu } from "./host-gpu.ts";
 import {
   DESKTOP_PROTOCOL,
   DesktopCredentialBridge,
@@ -142,6 +145,16 @@ export function selectedCloudUrl(
   env: Record<string, string | undefined> = process.env,
 ): string {
   return nonblank(env.ALIASMODE_CLOUD_URL) ?? config.cloudUrl ?? OFFICIAL_CLOUD_URL;
+}
+
+/** A person opening the desktop app starts on Cloud sign-in, so signing in
+ *  needs no restart. Background (agent) launches stay Local. */
+export function desktopFirstRunMode(
+  desktop: boolean,
+  env: Record<string, string | undefined> = process.env,
+): "local" | "cloud" | null {
+  if (!desktop) return null;
+  return env.ALIASMODE_BACKGROUND === "1" ? "local" : "cloud";
 }
 
 export function cloudRuntimeConfiguration(
@@ -376,14 +389,19 @@ function makeLauncher(
   remoteMode = false,
   defaultDataRoot = "profiles",
   ensureSearchProvider = ensureDuckDuckGoDefault,
+  // Local and Cloud profiles share one downloaded Chromium 159 runtime.
+  chromiumRuntimeRoot?: string,
 ): Launcher {
   const unsafeCanary = has(rest, "unsafe-disable-identity-gates");
+  // Chrome will not start as root with its sandbox on, and Docker runs as root by default.
+  const noSandbox = has(rest, "no-sandbox") || (process.platform === "linux" && process.getuid?.() === 0);
   const autofill = new AutofillBridge(store);
   autofill.listen();
   return new Launcher({
     store,
     autofill,
     dataRoot: defaultDataRoot,
+    ...(chromiumRuntimeRoot ? { chromiumRuntimeRoot } : {}),
     headless: has(rest, "headless"),
     // Explicit canary-only escape hatch for constrained test hosts where a
     // full browser identity probe cannot complete. Never enable in production.
@@ -397,8 +415,9 @@ function makeLauncher(
     // sandbox explicitly; normal hosts keep the sandbox enabled by default.
     baseArgs: [
       `--aliasmode-launcher-pid=${process.pid}`,
-      ...(has(rest, "no-sandbox") ? ["--no-sandbox"] : []),
+      ...(noSandbox ? ["--no-sandbox"] : []),
     ],
+    ...(process.platform === "linux" && !noSandbox ? { chromiumSandboxBlocked: () => linuxChromiumSandboxBlocked() } : {}),
     ...(unsafeCanary ? {} : { ensureSearchProvider }),
     // In remote mode the coordinator injects the roamed session over CDP, so the launcher's own
     // bootstrap cookie injection is turned off — and because the login is re-injected from the hub,
@@ -406,6 +425,12 @@ function makeLauncher(
     // "something went wrong opening your profile" dialog) instead of the login being disk-authoritative.
     ...(remoteMode ? { ensureCookies: async () => ({ injected: false }), resetStorageOnUncleanExit: true } : {}),
   });
+}
+
+/** Download the browser runtimes that saved and newly saved profiles need, so a first open does not wait. */
+function prefetchBrowserRuntimes(launcher: Launcher, store: ProfileStore): void {
+  store.onProfileSaved = (profile) => launcher.prefetchBrowserRuntimes([profile]);
+  launcher.prefetchBrowserRuntimes(store.listProfiles());
 }
 
 function makeCloudBrowser(
@@ -422,7 +447,7 @@ function makeCloudBrowser(
     queue: () => pendingSync.queue(),
     accountId: () => connection.accountId(),
     deviceId: () => connection.deviceId(),
-    readSession: (endpoint, captureSeed) => readSessionInSubprocess(endpoint, { captureSeed }),
+    readSession: (endpoint, captureSeed, options) => readSessionInSubprocess(endpoint, { ...options, captureSeed }),
     applySession: (endpoint, bundle, urls) =>
       applySessionToEndpoint(endpoint, bundle, urls, { log: (m) => console.log(`[aliasmode] ${m}`) }),
     log: (m) => console.log(`[aliasmode] ${m}`),
@@ -1294,7 +1319,8 @@ function cloudCloseHasSync(
   result: CloudBrowserCloseResult,
   sync: "complete" | "pending" | "conflict",
 ): boolean {
-  return result.closed && result.sync === sync;
+  // A smoke close must save its fresh session, not only the last checkpoint.
+  return result.closed && result.sync === sync && !result.captureFailed;
 }
 
 export interface CloudLauncherSmokeRuntime {
@@ -2055,6 +2081,9 @@ function createCloudCrossDeviceSyntheticRuntime(
     failedStartGeneration() { return undefined; },
     matchesCloudSession() { return false; },
     recordCloudSession() {},
+    newIdentityApplied() { return false; },
+    recordNewIdentity() {},
+    async resetUserData() {},
     async start(profileId, _launchArgs, options) {
       calls.start++;
       generation++;
@@ -2093,14 +2122,10 @@ function createCloudCrossDeviceSyntheticRuntime(
         ? "alive"
         : "generation_changed";
     },
-    async pageTargetFingerprint(profileId, expected) {
-      const launch = store.getLaunch(profileId);
-      if (!launch || launch.debugPort !== expected.debugPort || launch.startedAt !== expected.startedAt) return null;
-      return JSON.stringify([{ id: `fixture-${device}`, url: "https://x.com/home" }]);
-    },
     browserStorageWatchPaths() {
       return [];
     },
+    async navigate() {},
   };
   const coordinator = new CloudBrowserCoordinator({
     cloud: connection.client,
@@ -2119,7 +2144,7 @@ function createCloudCrossDeviceSyntheticRuntime(
       appliedSessions.push(bundle);
     },
     heartbeatMs: 0,
-    dirtyMonitorMs: 0,
+    storageCheckpoints: false,
   });
 
   return {
@@ -2374,6 +2399,8 @@ async function runCloudLauncherSmoke(paths: StatePaths, rest: string[]): Promise
     rest,
     true,
     paths.cloudProfiles,
+    undefined,
+    join(paths.root, "runtimes"),
   );
   const profile = smokeProfile(
     profileId,
@@ -2385,6 +2412,7 @@ async function runCloudLauncherSmoke(paths: StatePaths, rest: string[]): Promise
     profile.engine = engine;
     profile.firefox = createFirefoxProfileConfig(profile.screenWidth, profile.screenHeight);
   }
+  if (flag(rest, "chromium-runtime") === "aliasmode") profile.chromiumRuntime = "aliasmode";
   let payload = encodePortableProfile(profile, JSON.stringify({
     cookies: [{
       name: "auth_token",
@@ -2418,6 +2446,9 @@ async function runCloudLauncherSmoke(paths: StatePaths, rest: string[]): Promise
     },
     async closeOpen(_registrationId: string, request: { expectedVersion: number; payload: typeof payload }) {
       if (request.expectedVersion !== version) throw new Error("Cloud launcher smoke received a stale close");
+      if (request.payload.schemaVersion !== payload.schemaVersion) {
+        throw new Error("Cloud launcher smoke close changed the profile's browser runtime");
+      }
       if (!request.payload.session.cookies.some((cookie) =>
         cookie.name === "auth_token" && cookie.value === "aliasmode-smoke"
       )) {
@@ -2458,6 +2489,7 @@ async function runCloudLauncherSmoke(paths: StatePaths, rest: string[]): Promise
   } finally {
     await coordinator.releaseAll(true).catch(() => false);
     await launcher.stop(profileId).catch(() => false);
+    await launcher.cacheCleanupSettled(profileId);
     smokeProxy?.close?.();
     queue.close();
     store.close();
@@ -2584,12 +2616,9 @@ async function main() {
   }
   const appConfig = new AppConfigStore(paths.config);
   let savedMode = appConfig.read();
-  if (
-    desktop &&
-    process.env.ALIASMODE_BACKGROUND === "1" &&
-    savedMode.mode === "unconfigured"
-  ) {
-    savedMode = appConfig.setMode("local");
+  const firstRunMode = savedMode.mode === "unconfigured" ? desktopFirstRunMode(desktop) : null;
+  if (firstRunMode) {
+    savedMode = appConfig.setMode(firstRunMode, firstRunMode === "cloud" ? selectedCloudUrl(savedMode) : undefined);
   }
   const defaultCloudUrl = selectedCloudUrl(savedMode);
   const cloudConfig = cloudRuntimeConfiguration(savedMode);
@@ -2598,6 +2627,7 @@ async function main() {
         new SupabaseAuthClient({
           baseUrl: cloudConfig.authUrl,
           anonKey: cloudConfig.anonKey,
+          fetchFn: systemProxyFetch,
         }),
         undefined,
         desktopCredentials
@@ -2619,6 +2649,7 @@ async function main() {
     ? new CloudConnectionRuntime({
         baseUrl: cloudConfig.apiUrl,
         accessToken: () => cloudAuth.accessTokenOrRefresh(),
+        fetchFn: systemProxyFetch,
         installation: {
           installationId: defaultOperatorName(identityDbPath),
           label: hostname(),
@@ -2627,7 +2658,7 @@ async function main() {
         },
       })
     : undefined;
-  const mcpTunnel = process.platform === "win32" && agentNonce && cloudAuth && cloudConfig && cloudConnection
+  const mcpTunnel = agentNonce && cloudAuth && cloudConfig && cloudConnection
     ? new McpTunnelRuntime({
         baseUrl: cloudConfig.apiUrl,
         accessToken: () => cloudAuth.accessTokenOrRefresh(),
@@ -2710,10 +2741,11 @@ async function main() {
         // attributes locks to this id; a per-operator token overrides it.
         const owner = defaultOperatorName(identityDbPath);
         console.log(`local instance "${owner}" (hub lock attribution: this box's operator id)`);
-        const launcher = makeLauncher(store, rest, true, profileDataRoot);
+        const launcher = makeLauncher(store, rest, true, profileDataRoot, undefined, join(paths.root, "runtimes"));
         await launcher.reconcileOrphans();
+        prefetchBrowserRuntimes(launcher, store);
         const coord = new RemoteCoordinator({
-          hub: new HubClient(hubUrl, password, owner),
+          hub: new HubClient(hubUrl, password, owner, systemProxyFetch),
           launcher,
           store,
           readSession: (endpoint, captureSeed) => readSessionInSubprocess(endpoint, { captureSeed }),
@@ -2736,6 +2768,7 @@ async function main() {
               remote: coord,
               lifecycleAdmission: lifecycleAdmission!,
               appConfig,
+              scriptBusy: (id) => server.scriptBusy(id),
             })
           : undefined;
         const server = serveDashboard({
@@ -2810,7 +2843,7 @@ async function main() {
       // stale crash row rejects startup before it can be proven dead.
       console.log(`${configuredMode.mode} mode: preparing browser recovery`);
       console.log("startup: initializing autofill bridge");
-      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot);
+      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, join(paths.root, "runtimes"));
       console.log(`startup: checking ${store.listLaunches().length} saved browser process(es)`);
       await launcher.reconcileOrphans();
       if (savedMode.mode !== "cloud") {
@@ -2820,6 +2853,9 @@ async function main() {
       console.log("startup: browser recovery checks complete");
       const cloudBrowser = makeCloudBrowser(launcher, store, cloudConnection, pendingSync);
       startMemoryAttributionLog();
+      prefetchBrowserRuntimes(launcher, store);
+      // New profiles keep to this computer's GPU family: read it now, off the event loop.
+      void waitForHostGpu();
       if (configuredMode.mode === "cloud") {
         console.log("cloud mode: waiting for verified authentication before loading profiles");
         if (cloudBrowser && !desktopHealth) installCloudShutdown(cloudBrowser, mcpTunnel);
@@ -2828,8 +2864,10 @@ async function main() {
               launcher,
               store,
               cloudBrowser,
+              cloudConnection,
               lifecycleAdmission: lifecycleAdmission!,
               appConfig,
+              scriptBusy: (id) => server.scriptBusy(id),
             })
           : undefined;
         const server = serveDashboard({
@@ -2888,6 +2926,7 @@ async function main() {
             store,
             lifecycleAdmission: lifecycleAdmission!,
             appConfig,
+            scriptBusy: (id) => server.scriptBusy(id),
           })
         : undefined;
       const server = serveDashboard({
@@ -2920,11 +2959,12 @@ async function main() {
     }
     case "serve": {
       const store = new ProfileStore(dbPath);
-      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot);
+      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, join(paths.root, "runtimes"));
       await launcher.reconcileOrphans();
       if (savedMode.mode !== "cloud") await launcher.certifySurvivors();
       const cloudBrowser = makeCloudBrowser(launcher, store, cloudConnection, pendingSync);
       startMemoryAttributionLog();
+      prefetchBrowserRuntimes(launcher, store);
       if (cloudBrowser) installCloudShutdown(cloudBrowser);
       serveDashboard({
         launcher,
@@ -3011,10 +3051,13 @@ async function main() {
   }
 }
 
-// Only run the CLI when executed directly (`bun cli.ts …`), not when imported (e.g. by tests).
-if (import.meta.main) {
+export function runCli(): void {
   main().catch(() => {
     console.error("[aliasmode] FATAL command failure");
     process.exit(1);
   });
 }
+
+// Only run the CLI when executed directly (`bun cli.ts …`), not when imported (e.g. by tests).
+// The compiled sidecar starts it from sidecar-entry.ts.
+if (import.meta.main) runCli();

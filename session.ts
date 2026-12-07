@@ -88,6 +88,10 @@ export interface CapturedSessionBundle extends SessionBundle {
 export interface SessionCaptureSeed {
   origins: string[];
   telegramClient?: TelegramWebClient;
+  /** Read only origins that have an open tab, with no temporary page. */
+  openTabsOnly?: boolean;
+  /** Saved storage of the seed origins. An origin that the browser cannot open keeps it. Not sent to the worker. */
+  saved?: OriginStorage[];
 }
 
 export interface NormalizedSessionBundle {
@@ -210,6 +214,10 @@ function canonicalWebOrigin(value: string): string | null {
     return null;
   }
 }
+
+// AliasMode Chromium 155 exits when a document from a route loads on a Chrome Web Store origin, as
+// the storage captures and restores here do. The Web Store keeps no login, so its storage is skipped.
+const WEB_STORE_ORIGINS = new Set(["https://chromewebstore.google.com", "https://chrome.google.com"]);
 
 /** Canonical user-visible web page URL, excluding AliasMode's temporary/internal pages. */
 export function canonicalUserPageUrl(value: unknown): string | null {
@@ -476,6 +484,16 @@ export function bundleTelegramClient(bundle: string): TelegramWebClient | undefi
 }
 
 /**
+ * The Telegram client a profile opens on. A profile without a live login opens on Web K, so its next
+ * login is made there: Web K logs out a login made on Web A when its home data center is not 2
+ * (Ajaxy/telegram-tt#475), while one made on Web K survives switching either way. A live login
+ * keeps the client it last used, and one of unknown client keeps Web A, where older logins were made.
+ */
+export function telegramHomeClient(bundle: string): TelegramWebClient {
+  return bundleHasTelegramAuthStorage(bundle) ? bundleTelegramClient(bundle) ?? "a" : "k";
+}
+
+/**
  * Stable, auth-only signature used by the fast checkpoint loop. Cache/message changes are excluded, so
  * this changes only when a Telegram login/passcode/client actually changes.
  */
@@ -508,6 +526,19 @@ export function stripTelegramOrigin(bundle: string): string {
   if (!parsed || !Array.isArray(parsed.origins)) return bundle;
   parsed.origins = parsed.origins.filter((o: { origin?: string }) => o?.origin !== "https://web.telegram.org");
   return JSON.stringify(parsed);
+}
+
+/**
+ * Changes when a supported site logs in, logs out or switches account, but not on other cookie or
+ * storage churn: the live auth cookie values and the Telegram auth storage.
+ */
+export function sessionLoginSignature(bundle: string, now = Date.now()): string {
+  const parsed = parseBundle(bundle);
+  const cookies = (parsed?.cookies ?? []) as Array<{ name?: string; value?: string; domain?: string; expires?: number }>;
+  const logins = AUTH_COOKIES.flatMap((auth) => cookies
+    .filter((c) => c?.name === auth.cookie && cookieDomainMatches(c.domain, auth.parentDomain) && cookieIsLive(c, now))
+    .map((c) => `${auth.parentDomain}:${auth.cookie}=${c.value ?? ""}`)).sort();
+  return createHash("sha256").update(JSON.stringify({ logins, telegram: telegramAuthSignature(bundle) })).digest("hex");
 }
 
 /** Which supported platforms this bundle is actually logged in for, derived from the bundle's auth material. */
@@ -565,7 +596,37 @@ export function sessionCaptureSeed(bundle: string): SessionCaptureSeed {
   return {
     origins: normalized.origins.map((origin) => origin.origin),
     ...(normalized.telegramClient ? { telegramClient: normalized.telegramClient } : {}),
+    ...(normalized.origins.length ? { saved: normalized.origins } : {}),
   };
+}
+
+/** The seed as the capture worker gets it: the origin names, without the saved storage. */
+export function workerCaptureSeed(seed: SessionCaptureSeed): SessionCaptureSeed {
+  const { saved: _saved, ...names } = seed;
+  return names;
+}
+
+/**
+ * The Firefox worker lists the origins that the browser did not open for a storage read. They keep
+ * the storage of the last saved session, so one blocked origin does not stop a capture or lose data.
+ */
+export function keepUnreadableOrigins(bundle: string, saved: OriginStorage[] = []): string {
+  const parsed = parseBundle(bundle);
+  if (!isRecord(parsed) || parsed.unreadableOrigins === undefined) return bundle;
+  const { unreadableOrigins, ...captured } = parsed;
+  if (!Array.isArray(unreadableOrigins) || !Array.isArray(captured.origins)) throw new Error("invalid captured session bundle");
+  const kept = saved.filter((origin) => unreadableOrigins.includes(origin.origin));
+  const origins = [...captured.origins as OriginStorage[], ...kept].sort((a, b) => a.origin < b.origin ? -1 : a.origin > b.origin ? 1 : 0);
+  return JSON.stringify({ ...captured, origins });
+}
+
+/** Add the saved storage of each origin that a capture did not read. */
+export function keepUncapturedOrigins(bundle: string, saved: OriginStorage[] = []): string {
+  const captured = parseCapturedSessionBundle(bundle);
+  const read = new Set(captured.origins.map((origin) => origin.origin));
+  const origins = [...captured.origins, ...saved.filter((origin) => !read.has(origin.origin))]
+    .sort((a, b) => a.origin < b.origin ? -1 : a.origin > b.origin ? 1 : 0);
+  return JSON.stringify({ ...captured, origins });
 }
 
 function canonicalValue(value: unknown): unknown {
@@ -630,6 +691,7 @@ async function primeCaptureOrigins(context: any, seed: SessionCaptureSeed): Prom
       if (pageUrl) origins.add(new URL(pageUrl).origin);
     } catch {}
   }
+  for (const origin of WEB_STORE_ORIGINS) origins.delete(origin);
   const pages: any[] = [];
   const routes: Array<{ url: string; handler: (route: any) => unknown }> = [];
   const cdpSessions: any[] = [];
@@ -874,11 +936,11 @@ export async function readSession(
   ws: string,
   captureSeed: SessionCaptureSeed = { origins: [] },
 ): Promise<string> {
-  const bundle = await runPlaywrightWorker<string>("session-capture", {
+  const bundle = keepUnreadableOrigins(await runPlaywrightWorker<string>("session-capture", {
     endpoint: ws,
     connectTimeoutMs: 30_000,
-    captureSeed,
-  }, { timeoutMs: SESSION_SUBPROCESS_TIMEOUT_MS });
+    captureSeed: workerCaptureSeed(captureSeed),
+  }, { timeoutMs: SESSION_SUBPROCESS_TIMEOUT_MS }), captureSeed.saved);
   parseCapturedSessionBundle(bundle);
   return bundle;
 }
@@ -927,11 +989,12 @@ export async function readSessionInSubprocess(
   ws: string,
   options: ReadSessionSubprocessOptions = {},
 ): Promise<string> {
-  const bundle = await runPlaywrightWorker<string>("session-capture", {
+  const captureSeed = options.captureSeed ?? { origins: [] };
+  const bundle = keepUnreadableOrigins(await runPlaywrightWorker<string>("session-capture", {
     endpoint: ws,
     connectTimeoutMs: 30_000,
-    captureSeed: options.captureSeed ?? { origins: [] },
-  }, { ...options, timeoutMs: options.timeoutMs ?? SESSION_SUBPROCESS_TIMEOUT_MS });
+    captureSeed: workerCaptureSeed(captureSeed),
+  }, { ...options, timeoutMs: options.timeoutMs ?? SESSION_SUBPROCESS_TIMEOUT_MS }), captureSeed.saved);
   parseCapturedSessionBundle(bundle);
   return bundle;
 }
@@ -1015,7 +1078,7 @@ export async function restoreOriginStorage(context: any, origins: OriginStorage[
   // production so seeding never navigates or races the operator's real tabs.
   const targets = origins.flatMap((target) => {
     const origin = canonicalWebOrigin(target.origin);
-    return origin ? [{ ...target, origin }] : [];
+    return origin && !WEB_STORE_ORIGINS.has(origin) ? [{ ...target, origin }] : [];
   });
   if (targets.length === 0) return;
   const existing = context.pages();

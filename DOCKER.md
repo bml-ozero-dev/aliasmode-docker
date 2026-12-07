@@ -1,10 +1,10 @@
 # AliasMode Linux Docker
 
-此仓库从 [AliasMode](https://github.com/aliasmode/aliasmode) 的 `v0.1.0-beta.51`（`f6bfff1ef24cd4bdedf6d53cd12cd02d61ec90f2`）派生，保留上游 Git 历史和源码布局。`main` 是 Docker 可部署分支，`upstream` 跟踪官方 `main`，`sync/upstream-main` 用于提交同步 PR。
+此仓库基于 [AliasMode](https://github.com/aliasmode/aliasmode)，已合并官方 `main` 至 `003f3677f09d0220be068e6858e2b2367cef043f`（应用版本 `0.1.0-beta.77`）。`main` 是 Docker 可部署分支，`upstream` 跟踪官方 `main`，`sync/upstream-main` 用于提交同步 PR。
 
 ## 启动
 
-在仓库根目录运行以下命令。镜像使用 `linux/amd64`，首次构建会下载 Google Chrome、Bun、Selkies、Mihomo 和 `kdocs-cli`。
+在仓库根目录运行以下命令。镜像使用 `linux/amd64`，首次构建会下载 Google Chrome、AliasMode Firefox、Bun、Selkies、Mihomo 和 `kdocs-cli`。选用 AliasMode Chromium 的配置在首次启动浏览器时按上游校验值下载运行时。
 
 ```sh
 docker compose up -d --build
@@ -32,7 +32,7 @@ curl -fsS http://127.0.0.1:50420/ui/api/health
 
 构建可通过 `docker compose build --build-arg APT_MIRROR=http://deb.debian.org` 等方式覆盖依赖源。可配置的参数包括 `APT_MIRROR`、`BUN_VERSION`、`BUN_REGISTRY`、`CHROME_DEB_URL`、`SELKIES_VERSION`、`SELKIES_DOWNLOAD_BASE`、`MIHOMO_VERSION`、`MIHOMO_DOWNLOAD_BASE` 和 `KDOCS_CLI_VERSION`。默认 Chrome URL 指向当前稳定版。需要锁定 Chrome 版本时，请传入固定版本的 `.deb` URL。
 
-上游 `beta.51` 的 Playwright 补丁缺少一个 diff 分隔换行。镜像在运行 `bun install --frozen-lockfile` 前修复容器内的补丁副本。Git 中的三个补丁保留上游原始内容。
+上游 `beta.77` 的 Playwright 补丁仍缺少一个 diff 分隔换行。镜像在运行 `bun install --frozen-lockfile` 前修复容器内的补丁副本。Git 中的三个补丁保留上游原始内容。
 
 ## 可选 WPS 连接
 

@@ -3,6 +3,7 @@ import { ProfileStore } from "./store.ts";
 import type { Launcher } from "./launcher.ts";
 import { parseExport } from "./parse.ts";
 import { handleUserApi } from "./adspower-users.ts";
+import { syncFirefoxTimezone } from "./firefox-config.ts";
 
 const SAMPLE = `id=k1d0cd11
 name=acct
@@ -163,6 +164,41 @@ test("user/create without a proxy succeeds and skips geoip", async () => {
   expect(p.group).toBe("g");
 });
 
+/** Runs `run` as if on Windows x64, Apple Silicon macOS, or Linux x64. */
+async function onHost(platform: "win32" | "darwin" | "linux", run: () => Promise<void>): Promise<void> {
+  const host = { platform: process.platform, arch: process.arch };
+  Object.defineProperties(process, { platform: { value: platform }, arch: { value: platform === "darwin" ? "arm64" : "x64" } });
+  try {
+    await run();
+  } finally {
+    Object.defineProperties(process, { platform: { value: host.platform }, arch: { value: host.arch } });
+  }
+}
+
+// The API's clients use the CDP WebSocket, so it creates Chromium 155 profiles on every computer.
+test.each(["win32", "darwin", "linux"] as const)("user/create on %s defaults to Chromium 155, and an explicit browser request wins", async (platform) => {
+  const { store, launcher } = setup();
+  const create = async (body: object) => {
+    const response = await (await handleUserApi(post("/api/v1/user/create", { name: "n", ...body }), launcher, store, null, geoip))!.json();
+    expect(response.code).toBe(0);
+    return store.getProfile(response.data.id)!;
+  };
+  await onHost(platform, async () => {
+    expect(await create({})).toMatchObject({ engine: "chromium", chromiumRuntime: "aliasmode" });
+    const cloak = await create({ chromium_runtime: "cloakbrowser" });
+    expect(cloak.engine).toBe("chromium");
+    expect(cloak.chromiumRuntime).toBeUndefined();
+    expect(await create({ engine: "chromium" })).toMatchObject({ engine: "chromium", chromiumRuntime: "aliasmode" });
+    // A Firefox profile keeps the proxy's timezone in its saved configuration.
+    const firefox = await create({
+      engine: "firefox",
+      user_proxy_config: { proxy_type: "http", proxy_host: "9.9.9.9", proxy_port: "8000" },
+    });
+    expect(firefox.engine).toBe("firefox");
+    expect(firefox.firefox!.config.timezone).toBe("America/New_York");
+  });
+});
+
 test("user/update persists the exact name and AdsPower credential fields", async () => {
   const { store, launcher } = setup();
   const before = store.getProfile("k1d0cd11")!;
@@ -227,6 +263,144 @@ test("user/update leaves omitted credentials unchanged", async () => {
   });
 });
 
+test("user/update sends only supplied fields to a Cloud roster", async () => {
+  const { store, launcher } = setup();
+  const updates: unknown[] = [];
+  const roster = {
+    listProfiles: async () => [],
+    updateProfile: async (id: string, edits: unknown) => { updates.push({ id, edits }); },
+  };
+  const body = await (await handleUserApi(
+    post("/api/v1/user/update", { user_id: "k1d0cd11", name: "renamed", username: "renamed", fakey: "SEED" }),
+    launcher,
+    store,
+    null,
+    undefined,
+    roster,
+  ))!.json();
+
+  expect(body.code).toBe(0);
+  expect(updates).toEqual([{ id: "k1d0cd11", edits: { name: "renamed", username: "renamed", twofa: "SEED" } }]);
+  expect(store.getProfile("k1d0cd11")!.name).toBe("acct");
+});
+
+test("user/update changes only the proxy and gives it the new exit timezone", async () => {
+  const { store, launcher } = setup();
+  const body = await (await handleUserApi(post("/api/v1/user/update", {
+    user_id: "k1d0cd11",
+    user_proxy_config: { proxy_type: "socks5", proxy_host: "5.6.7.8", proxy_port: 1080, proxy_user: "nu", proxy_password: "np" },
+  }), launcher, store, null, geoip))!.json();
+
+  expect(body.code).toBe(0);
+  expect(store.getProfile("k1d0cd11")).toMatchObject({
+    name: "acct",
+    proxy: { type: "socks5", host: "5.6.7.8", port: "1080", user: "nu", pass: "np" },
+    timezone: "America/New_York",
+  });
+});
+
+test("user/update removes the proxy with proxy_soft no_proxy", async () => {
+  const { store, launcher } = setup();
+  const body = await (await handleUserApi(post("/api/v1/user/update", {
+    user_id: "k1d0cd11",
+    user_proxy_config: { proxy_soft: "no_proxy" },
+  }), launcher, store, null, geoip))!.json();
+
+  expect(body.code).toBe(0);
+  expect(store.getProfile("k1d0cd11")!.proxy).toBeNull();
+});
+
+test("user/update keeps a typed timezone when the proxy changes", async () => {
+  const { store, launcher } = setup();
+  const profile = store.getProfile("k1d0cd11")!;
+  store.upsertProfile({ ...profile, timezone: "Europe/Paris", locale: "hi-IN", timezoneManual: true });
+  let lookups = 0;
+  const counting = async () => { lookups++; return geoip(); };
+  const body = await (await handleUserApi(post("/api/v1/user/update", {
+    user_id: "k1d0cd11",
+    user_proxy_config: { proxy_host: "5.6.7.8", proxy_port: "8080" },
+  }), launcher, store, null, counting))!.json();
+
+  expect(body.code).toBe(0);
+  expect(lookups).toBe(0);
+  expect(store.getProfile("k1d0cd11")).toMatchObject({ proxy: { host: "5.6.7.8", port: "8080" }, timezone: "Europe/Paris", locale: "hi-IN" });
+});
+
+const franceExit = async () => ({
+  json: async () => ({ timezone: "Europe/Paris", country_code: "FR", status: "success", countryCode: "FR" }),
+});
+const exitLookupDown = async () => { throw new Error("lookup down"); };
+const newProxyUpdate = { user_id: "k1d0cd11", user_proxy_config: { proxy_host: "5.6.7.8", proxy_port: "8080" } };
+
+/** A Chromium profile made on a computer in India, and a Firefox one, both without a proxy. */
+async function indiaProfile(store: ProfileStore, launcher: Launcher, engine: "chromium" | "firefox") {
+  if (engine === "chromium") {
+    const profile = store.getProfile("k1d0cd11")!;
+    store.upsertProfile({ ...profile, proxy: null, timezone: "Asia/Kolkata", locale: "hi-IN" });
+    return "k1d0cd11";
+  }
+  const created = await (await handleUserApi(post("/api/v1/user/create", { name: "ff", engine: "firefox" }), launcher, store))!.json();
+  const profile = store.getProfile(created.data.id)!;
+  const saved = { ...profile, timezone: "Asia/Kolkata", locale: "hi-IN" };
+  syncFirefoxTimezone(saved);
+  store.upsertProfile(saved);
+  return created.data.id as string;
+}
+
+test.each([
+  ["chromium", "exit found", franceExit, { timezone: "Europe/Paris", locale: "fr-FR" }],
+  ["firefox", "exit found", franceExit, { timezone: "Europe/Paris", locale: "fr-FR" }],
+  ["chromium", "lookup failed", exitLookupDown, { timezone: "Asia/Kolkata", locale: "hi-IN" }],
+  ["firefox", "lookup failed", exitLookupDown, { timezone: "Asia/Kolkata", locale: "hi-IN" }],
+] as const)("user/update saves a new proxy on a %s profile from India, %s", async (engine, _outcome, geoipFetch, expected) => {
+  const { store, launcher } = setup();
+  const id = await indiaProfile(store, launcher, engine);
+  const body = await (await handleUserApi(post("/api/v1/user/update", { ...newProxyUpdate, user_id: id }), launcher, store, null, geoipFetch))!.json();
+
+  expect(body.code).toBe(0);
+  const saved = store.getProfile(id)!;
+  expect(saved).toMatchObject({ proxy: { host: "5.6.7.8", port: "8080" }, ...expected });
+  if (engine === "firefox") {
+    expect(saved.firefox!.config).toMatchObject({ timezone: expected.timezone, "navigator.language": expected.locale });
+  }
+});
+
+test("user/update rejects a bad proxy and an empty update without changing the profile", async () => {
+  const { store, launcher } = setup();
+  const user_id = "k1d0cd11";
+  for (const [payload, msg] of [
+    [{ user_id, user_proxy_config: { proxy_host: "" } }, "user_proxy_config needs proxy_host and proxy_port"],
+    [{ user_id, user_proxy_config: { proxy_host: "5.6.7.8" } }, "invalid proxy port"],
+    [{ user_id, user_proxy_config: { proxy_type: "ftp", proxy_host: "5.6.7.8", proxy_port: "21" } }, "unsupported proxy type"],
+    [{ user_id }, "nothing to update"],
+  ] as const) {
+    const body = await (await handleUserApi(post("/api/v1/user/update", payload), launcher, store, null, geoip))!.json();
+    expect(body.code).toBe(-1);
+    expect(body.msg).toContain(msg);
+  }
+  expect(store.getProfile(user_id)).toMatchObject({ name: "acct", proxy: { host: "1.2.3.4", port: "8080" } });
+});
+
+test("user/update sends a proxy-only edit to a Cloud roster", async () => {
+  const { store, launcher } = setup();
+  const updates: unknown[] = [];
+  const roster = {
+    listProfiles: async () => [],
+    updateProfile: async (id: string, edits: unknown) => { updates.push({ id, edits }); },
+  };
+  const body = await (await handleUserApi(
+    post("/api/v1/user/update", { user_id: "k1d0cd11", user_proxy_config: { proxy_host: "5.6.7.8", proxy_port: "8080" } }),
+    launcher,
+    store,
+    null,
+    undefined,
+    roster,
+  ))!.json();
+
+  expect(body.code).toBe(0);
+  expect(updates).toEqual([{ id: "k1d0cd11", edits: { proxy: { type: "http", host: "5.6.7.8", port: "8080", user: "", pass: "" } } }]);
+});
+
 test("user/update on an unknown id fails AdsPower-style", async () => {
   const { store, launcher } = setup();
   const body = await (await handleUserApi(post("/api/v1/user/update", { user_id: "nope", name: "x" }), launcher, store))!.json();
@@ -236,7 +410,7 @@ test("user/update on an unknown id fails AdsPower-style", async () => {
 
 test("user/update rejects invalid names without changing the profile", async () => {
   const { store, launcher } = setup();
-  for (const name of [undefined, null, 7, "", " \t "]) {
+  for (const name of [null, 7, "", " \t "]) {
     const body = await (await handleUserApi(post("/api/v1/user/update", { user_id: "k1d0cd11", name }), launcher, store))!.json();
     expect(body.code).toBe(-1);
     expect(body.msg).toBe("name must be a non-empty string");
@@ -255,15 +429,17 @@ test("user/update returns a useful persistence failure", async () => {
 
 test("user/delete removes the profile row", async () => {
   const { store } = setup();
-  const stopped: string[] = [];
+  const events: string[] = [];
   const launcher = {
-    stop: async (id: string) => { stopped.push(id); return true; },
-    removeUserDataDir: () => true,
+    stop: async (id: string) => { events.push(`stop:${id}`); return true; },
+    // The folder is removed only after the post-stop cache delete has ended.
+    cacheCleanupSettled: async (id: string) => { events.push(`cache-settled:${id}`); },
+    removeUserDataDir: (id: string) => { events.push(`remove:${id}`); return true; },
   } as unknown as Launcher;
   const body = await (await handleUserApi(post("/api/v1/user/delete", { user_ids: ["k1d0cd11"] }), launcher, store))!.json();
   expect(body.code).toBe(0);
   expect(body.data.deleted).toBe(1);
-  expect(stopped).toEqual(["k1d0cd11"]);
+  expect(events).toEqual(["stop:k1d0cd11", "cache-settled:k1d0cd11", "remove:k1d0cd11"]);
   expect(store.getProfile("k1d0cd11")).toBeNull();
 });
 
@@ -290,6 +466,7 @@ test("user/delete drops the SQLite row even when the user-data path is refused",
   const launcher = {
     userDataDir: (id: string) => `/tmp/cloak-adspower-users-test/${id}`,
     stop: async () => true,
+    cacheCleanupSettled: async () => {},
     // Real Launcher.removeUserDataDir refuses out-of-root paths (returns false);
     // model that and assert the row is still cleaned up (path-safe SQL delete).
     removeUserDataDir: (id: string) => {
@@ -434,6 +611,20 @@ test("remote mode: name-only update keeps the lock-safe rename path", async () =
   expect(calls.renamed).toEqual([["rp1", "renamed"]]);
   expect(calls.saved).toEqual([]);
   expect(roster[0]!.name).toBe("renamed");
+});
+
+test("remote mode: proxy updates are refused", async () => {
+  const { store, launcher } = setup();
+  const { remote, calls } = fakeRemote();
+  const body = await (await handleUserApi(
+    post("/api/v1/user/update", { user_id: "rp1", user_proxy_config: { proxy_host: "5.6.7.8", proxy_port: "8080" } }),
+    launcher,
+    store,
+    remote,
+  ))!.json();
+
+  expect(body).toMatchObject({ code: -1, msg: "proxy updates are unavailable in legacy Remote mode" });
+  expect(calls.saved).toEqual([]);
 });
 
 test("remote mode: update reports missing profiles and rejects invalid names locally", async () => {

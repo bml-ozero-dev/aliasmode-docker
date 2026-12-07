@@ -10,6 +10,7 @@
  */
 
 import { runPlaywrightWorker, type PlaywrightWorkerOptions } from "./playwright-runtime.ts";
+import { chromiumFingerprint } from "./cdp.ts";
 import { fingerprintProbe, type FingerprintSample } from "./diagnose.ts";
 import { compareAttestation, observedFromSample, VERDICT_FIELDS } from "./fingerprint-attestation.ts";
 import type { FingerprintVerdict, ObservedFingerprint, Profile } from "./types.ts";
@@ -20,16 +21,20 @@ const DEFAULT_CAPTURE_TIMEOUT_MS = 15_000;
 /** Read the live fingerprint over CDP from an isolated secure page. */
 export async function captureFingerprint(
   ws: string,
-  opts: PlaywrightWorkerOptions = {},
+  opts: PlaywrightWorkerOptions & { privateProbe?: boolean } = {},
 ): Promise<FingerprintSample | null> {
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
+  const { privateProbe = false, ...workerOptions } = opts;
+  const timeoutMs = workerOptions.timeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
+  // Chromium answers raw CDP from this process; a Node worker would add its start-up to every open.
+  if (!privateProbe && !ws.startsWith("firefox://")) return chromiumFingerprint<FingerprintSample>(ws, `(${fingerprintProbe.toString()})()`, timeoutMs);
   return runPlaywrightWorker<FingerprintSample>("page", {
     endpoint: ws,
     kind: "fingerprint",
+    privateProbe,
     temporary: true,
     fingerprintScript: `(${fingerprintProbe.toString()})()`,
     connectTimeoutMs: timeoutMs,
-  }, { ...opts, timeoutMs: timeoutMs + 10_000 });
+  }, { ...workerOptions, timeoutMs: timeoutMs + 10_000 });
 }
 
 export interface RecordCaptureArgs {

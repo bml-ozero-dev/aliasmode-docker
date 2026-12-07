@@ -6,6 +6,8 @@
  * server.ts / ui.ts) never trigger React bundling.
  */
 
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import index from "./web/index.html";
 import { profileDisplayNo, type Launcher } from "./launcher.ts";
 import type { ProfileStore } from "./store.ts";
@@ -14,27 +16,37 @@ import type { AppConfigStore } from "./app-config.ts";
 import type { CloudAuthRuntime } from "./cloud-auth.ts";
 import type { CloudConnectionRuntime } from "./cloud-connection.ts";
 import type { CloudBrowserLifecycle } from "./cloud-browser.ts";
-import type { McpTunnelLifecycle } from "./mcp-tunnel.ts";
+import { helperEnvironment, type McpTunnelLifecycle } from "./mcp-tunnel.ts";
 import type { PendingSyncRuntime } from "./pending-sync.ts";
 import type { StatePaths } from "./paths.ts";
 import {
   handleRequest,
   handleRemoteBrowserControl,
   handleCloudBrowserControl,
+  handleNewIdentityRequest,
   handleAutomationHealthSnapshot,
   isAdsPowerBrowserControl,
   isLoopbackAddress,
   type BrowserLifecycleContext,
 } from "./server.ts";
 import { handleUiRequest, type UiHealthMetadata } from "./ui.ts";
-import { ScriptLibrary, ScriptSupervisor } from "./scripts.ts";
+import { ScriptLibrary, ScriptSupervisor, prefetchPythonFor } from "./scripts.ts";
+import { Scheduler } from "./scheduler.ts";
+import { AgentRunner, InProcessToolSession, McpHelperSession, cloudChat, ownModelChat, spawnMcpHelper } from "./agent-runner.ts";
+import { handleTrashRequest } from "./trash.ts";
+import { PythonRuntime } from "./python-runtime.ts";
+import { resolvePlaywrightRuntime } from "./playwright-runtime.ts";
 
-import { handleUserApi, type ProfileRoster } from "./adspower-users.ts";
+import { exitLocationForEdit, handleUserApi, profileWithEdits, type ProfileRoster } from "./adspower-users.ts";
+import { localeAfterProxyExit } from "./profile-locale.ts";
+import { proxyUrl } from "./proxy.ts";
+import { CloudProfileEditor } from "./cloud-profile-editor.ts";
 import {
   AGENT_CONTROL_MAX_MESSAGE_BYTES,
   AGENT_CONTROL_PATH,
   AGENT_CONTROL_PROTOCOL,
   AgentControlHub,
+  type AgentControlDeps,
   type AgentControlSession,
   validAgentAuthorization,
 } from "./agent-control.ts";
@@ -70,8 +82,11 @@ export interface DashboardServerOptions {
   lifecycleAdmissionOptions?: LifecycleAdmissionOptions;
   lifecycleAdmission?: LifecycleAdmissionController;
   health?: UiHealthMetadata | null;
+  companyWorkspace?: boolean;
   /** Desktop-generated nonce used by the installed agent adapter. */
   agentNonce?: string;
+  /** True while a script run uses the profile; the desktop automation API asks the dashboard's runner. */
+  scriptBusy?: (profileId: string) => boolean;
 }
 
 type AgentSocketData = {
@@ -91,9 +106,10 @@ function renderProfileCard(store: ProfileStore, id: string): Response {
   const p = store.getProfile(id);
   if (!p) return new Response("unknown profile", { status: 404, headers: { "content-type": "text/plain" } });
   const engine = typeof p === "object" && "engine" in p && p.engine === "firefox" ? "firefox" : "chromium";
-  const browser = engine === "firefox" ? "AliasMode Firefox" : "CloakBrowser";
+  // Named as in the dashboard.
+  const browser = engine === "firefox" ? "AliasMode Firefox" : p.chromiumRuntime ? "AliasMode Chromium" : "CloakBrowser";
   const capabilities = engine === "firefox"
-    ? "Native Firefox profile · no CDP, PDF, or Chrome extensions"
+    ? "Native Firefox profile · Playwright, MCP, and Firefox add-ons"
     : "CDP, PDF, and Chrome extensions";
   // Same number the browser window title and identity bookmark show: the
   // operator's custom NO. first, the store serial as fallback.
@@ -132,7 +148,7 @@ function cloudAutomationError(req: Request, opts: DashboardServerOptions): Respo
   if (
     opts.cloudBrowser &&
     (pathname === "/api/v1/status" || pathname === "/status" || isAdsPowerBrowserControl(pathname) ||
-      isCloudProfileRoute(req))
+      pathname === "/api/v2/browser-profile/new-identity" || isCloudProfileRoute(req))
   ) {
     return null;
   }
@@ -157,11 +173,12 @@ function automationHealthResponse(
   return handleAutomationHealthSnapshot(req, remote);
 }
 
-/** AdsPower list/create routes backed by Cloud folders and profiles. */
+/** AdsPower list/create/update routes backed by Cloud folders and profiles. */
 function isCloudProfileRoute(req: Request): boolean {
   const pathname = new URL(req.url).pathname;
   return (req.method === "GET" && (pathname === "/api/v1/group/list" || pathname === "/api/v1/user/list")) ||
-    (req.method === "POST" && (pathname === "/api/v1/group/create" || pathname === "/api/v1/user/create"));
+    (req.method === "POST" && (pathname === "/api/v1/group/create" || pathname === "/api/v1/user/create" ||
+      pathname === "/api/v1/user/update"));
 }
 
 async function handleAutomationRequest(
@@ -185,6 +202,27 @@ async function handleAutomationRequest(
           if (!(await listGroups()).includes(name)) await opts.cloudConnection!.client.createFolder(name);
         },
         createProfile: (profile) => cloudBrowser.create(profile),
+        // Same paths as the Edit dialog: a profile open on this device is edited
+        // live and its session sync carries the change; a closed one is saved to Cloud.
+        updateProfile: async (id, edits) => {
+          if (cloudBrowser.canEditLive?.(id) === true) {
+            const live = store.getProfile(id);
+            if (!live) throw new Error(`no such profile: ${id}`);
+            const exit = await exitLocationForEdit(live, edits);
+            const next = profileWithEdits(live, edits, exit?.timezone ?? null);
+            if (exit) next.locale = localeAfterProxyExit(live, exit);
+            if (!(await cloudBrowser.commitLiveEdit?.(next))) {
+              throw new Error("the browser just closed; retry the update");
+            }
+            return;
+          }
+          if (!opts.cloudConnection) throw new Error("Cloud connection is unavailable");
+          const editor = new CloudProfileEditor(opts.cloudConnection.client, store);
+          const { expectedVersion } = await editor.get(id);
+          // The Cloud editor takes the Edit dialog's proxy text and looks up the new proxy's timezone.
+          const { proxy, ...set } = edits;
+          await editor.save(id, expectedVersion, "proxy" in edits ? { ...set, proxy: proxy ? proxyUrl(proxy) : "" } : set);
+        },
       };
       const users = await handleUserApi(req, launcher, store, null, undefined, roster);
       if (users) return users;
@@ -195,6 +233,14 @@ async function handleAutomationRequest(
   const users = await handleUserApi(req, launcher, store, opts.remote);
   if (users) return users;
   const pathname = new URL(req.url).pathname;
+  if (pathname === "/api/v2/browser-profile/new-identity") {
+    return handleNewIdentityRequest(req, {
+      launcher, store, remote: opts.remote,
+      cloudBrowser: opts.cloudBrowser,
+      cloudClient: opts.cloudConnection?.client,
+      scriptBusy: opts.scriptBusy,
+    });
+  }
   if (opts.remote && isAdsPowerBrowserControl(pathname)) {
     return handleRemoteBrowserControl(req, opts.remote, launcher, store, lifecycle);
   }
@@ -250,25 +296,70 @@ export function serveDashboard(opts: DashboardServerOptions) {
   const admission = opts.lifecycleAdmission ?? new LifecycleAdmissionController(opts.lifecycleAdmissionOptions);
   const lifecycle = { admission };
   const agentNonce = opts.agentNonce;
-  const agentHub = agentNonce
-    ? new AgentControlHub({
-        launcher,
-        store,
-        admission,
-        remote: opts.remote,
-        cloudBrowser: opts.cloudBrowser,
-        cloudConnection: opts.cloudConnection,
-        log,
-      })
-    : undefined;
+  const agentControlDeps: AgentControlDeps = {
+    launcher,
+    store,
+    admission,
+    remote: opts.remote,
+    cloudBrowser: opts.cloudBrowser,
+    cloudConnection: opts.cloudConnection,
+    log,
+  };
+  const agentHub = agentNonce ? new AgentControlHub(agentControlDeps) : undefined;
   const library = agentNonce && opts.paths ? new ScriptLibrary(opts.paths.root, runtimeMode === "cloud", opts.cloudConnection, opts.defaultCloudUrl) : undefined;
-  const scripts = library && agentNonce ? {
-    library, nonce: agentNonce,
-    runner: new ScriptSupervisor({
-      root: opts.paths!.root, library, launcher, store, admission,
-      remote: opts.remote, cloudBrowser: opts.cloudBrowser, cloudConnection: opts.cloudConnection, log,
-    }),
-  } : undefined;
+  // The desktop app downloads Python for Python scripts; a source checkout uses python3.
+  const python = library && resolvePlaywrightRuntime().kind === "packaged"
+    ? new PythonRuntime(join(opts.paths!.root, "runtimes"), { log })
+    : undefined;
+  const runner = library && agentNonce ? new ScriptSupervisor({
+    root: opts.paths!.root, library, launcher, store, admission, python,
+    remote: opts.remote, cloudBrowser: opts.cloudBrowser, cloudConnection: opts.cloudConnection, log,
+  }) : undefined;
+  const scriptBusy = (profileId: string) => runner?.usesProfile(profileId) ?? false;
+  const automationOpts = { ...opts, scriptBusy };
+  const scheduler = library && runner ? new Scheduler({ root: opts.paths!.root, runner, scope: () => library.scope(), isOpen: opts.remote ? undefined : (id) => launcher.certifiedActive(id), log }) : undefined;
+  scheduler?.start();
+  const scripts = library && agentNonce && runner ? { library, nonce: agentNonce, python, runner, scheduler } : undefined;
+  // The hub and the in-process host share this object, so they see the runner set here.
+  if (scripts) agentControlDeps.scripts = scripts;
+  // The desktop app drives browsers through its packaged `aliasmode-mcp` helper; a source checkout
+  // runs the same MCP host inside this server.
+  const packaged = resolvePlaywrightRuntime().kind === "packaged";
+  const agentControl = agentHub ?? new AgentControlHub(agentControlDeps);
+  const agent = opts.paths && (!packaged || scripts) ? new AgentRunner({
+    root: opts.paths.root,
+    scope: () => runtimeMode === "cloud" ? opts.cloudConnection?.accountId() : "local",
+    openTools: packaged
+      ? (filesDir) => new McpHelperSession(() => spawnMcpHelper(
+        join(dirname(process.execPath), process.platform === "win32" ? "aliasmode-mcp.exe" : "aliasmode-mcp"),
+        helperEnvironment(),
+        filesDir,
+      ))
+      // A computed path keeps the compiled sidecar from bundling the MCP host and Playwright.
+      : () => new InProcessToolSession(async () => (await import(pathToFileURL(join(import.meta.dir, "agent", "in-process-host.mjs")).href))
+        .connectInProcess(agentControl.connect())),
+    cloudChat: () => {
+      const client = runtimeMode === "cloud" && opts.cloudConnection?.accountId() ? opts.cloudConnection.client : undefined;
+      return client ? cloudChat((body, signal) => client.aiChat(body, signal)) : undefined;
+    },
+    ownChat: (settings) => ownModelChat(settings),
+    trash: async (operation, profileIds) => {
+      const response = await handleTrashRequest(new Request(`http://127.0.0.1/ui/api/trash${operation === "restore" ? "/restore" : ""}`, {
+        method: operation === "restore" ? "POST" : "GET",
+        ...(operation === "restore" ? { body: JSON.stringify({ ids: profileIds ?? [] }) } : {}),
+      }), store, launcher, { cloudBrowser: opts.cloudBrowser, cloudConnection: opts.cloudConnection, cloudAuth: opts.cloudAuth });
+      const body = await response.json() as Record<string, unknown>;
+      if (body.ok !== true) throw new Error(String(body.error ?? "Trash request failed"));
+      const { ok: _ok, ...result } = body;
+      return result;
+    },
+    log,
+  }) : undefined;
+  if (library && python) {
+    python.prune();
+    // A user who already has a Python script gets the runtime before the first run.
+    void library.list().then((items) => prefetchPythonFor(python, items), () => {});
+  }
   const server = Bun.serve<AgentSocketData>({
     port,
     hostname,
@@ -294,9 +385,8 @@ export function serveDashboard(opts: DashboardServerOptions) {
     },
     fetch: async (req, server) => {
       const reqUrl = new URL(req.url);
-      const extra = await opts.extraRequest?.(req);
-      if (extra) return extra;
-      if ((reqUrl.pathname === "/ui/api/scripts" || reqUrl.pathname.startsWith("/ui/api/scripts/"))
+      if ((reqUrl.pathname === "/ui/api/scripts" || reqUrl.pathname.startsWith("/ui/api/scripts/")
+        || reqUrl.pathname === "/ui/api/agent" || reqUrl.pathname.startsWith("/ui/api/agent/"))
         && !isLoopbackAddress(server.requestIP(req)?.address)) {
         return Response.json({ ok: false, error: "loopback access only" }, { status: 403 });
       }
@@ -328,6 +418,8 @@ export function serveDashboard(opts: DashboardServerOptions) {
       // bound beyond loopback, this ingestion route remains local-only.
       const health = automationHealthResponse(req, server.requestIP(req)?.address, opts.remote);
       if (health) return health;
+      const extra = await opts.extraRequest?.(req);
+      if (extra) return extra;
       if (opts.cloudBrowser && req.method === "POST" && reqUrl.pathname === "/ui/api/profiles/update-file") {
         // A large batch must retain its result connection until all Cloud writes finish.
         server.timeout(req, 0);
@@ -344,7 +436,9 @@ export function serveDashboard(opts: DashboardServerOptions) {
           cloudBrowser: opts.cloudBrowser,
           mcpTunnel: opts.mcpTunnel,
           health: opts.health,
+          companyWorkspace: opts.companyWorkspace,
           scripts,
+          agent,
           runtimeMode,
         });
         if (ui) return ui;
@@ -353,11 +447,14 @@ export function serveDashboard(opts: DashboardServerOptions) {
         // Per-profile identity "card" (AdsPower-style landing page). Opened as a tab and
         // pointed to by the bookmark, so an operator can always see which account a window is.
         if (reqUrl.pathname === "/card") return renderProfileCard(store, reqUrl.searchParams.get("id") ?? "");
-        return handleAutomationRequest(req, opts, lifecycle);
+        return handleAutomationRequest(req, automationOpts, lifecycle);
       });
     },
   });
   void agentHub?.cleanupTemporaryProfiles();
   log(`dashboard + API on http://${hostname}:${server.port}  (UI at /, AliasMode Local API under /api; AdsPower-compatible)`);
-  return Object.assign(server, { stopScripts: () => scripts?.runner.shutdown() ?? Promise.resolve() });
+  return Object.assign(server, {
+    scriptBusy,
+    stopScripts: () => Promise.all([scheduler ? scheduler.shutdown() : scripts?.runner.shutdown(), agent?.shutdown()]).then(() => {}),
+  });
 }

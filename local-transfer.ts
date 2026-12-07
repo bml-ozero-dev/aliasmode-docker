@@ -1,8 +1,7 @@
 import { randomBytes, createCipheriv, createDecipheriv, scrypt } from "node:crypto";
-import { promisify } from "node:util";
+import type { PortableProfile } from "./contracts/cloud-v1.ts";
 import { decodePortableProfile } from "./portable-profile.ts";
 
-const deriveKey = promisify(scrypt);
 export const MAX_TRANSFER_BYTES = 128 * 1024 * 1024;
 const FORMAT = "account-browser-encrypted-v1";
 const AAD = Buffer.from(FORMAT);
@@ -11,7 +10,12 @@ async function keyFor(password: string, salt: Buffer): Promise<Buffer> {
   if (typeof password !== "string" || password.length < 12 || password.length > 1024) {
     throw new Error("迁移密码需要 12 至 1024 个字符");
   }
-  return await deriveKey(password, salt, 32, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }) as Buffer;
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, 32, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }, (error, key) => {
+      if (error) reject(error);
+      else resolve(key);
+    });
+  });
 }
 
 export async function encryptTransfer(payload: unknown, password: string) {
@@ -60,7 +64,7 @@ export function validateTransfer(payload: any) {
   if (payload?.version !== 1 || !Array.isArray(payload.profiles) || !payload.profiles.length || payload.profiles.length > 200 || !Array.isArray(payload.extensions)) {
     throw new Error("迁移内容格式错误");
   }
-  const profiles = payload.profiles.map(decodePortableProfile);
+  const profiles = (payload.profiles as PortableProfile[]).map(decodePortableProfile);
   if (new Set(profiles.map((p: any) => p.profile.id)).size !== profiles.length) throw new Error("迁移包包含重复环境编号");
   const seen = new Set<string>();
   let totalBytes = 0, fileCount = 0;

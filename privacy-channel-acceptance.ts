@@ -59,11 +59,12 @@ const checkRtc6 = async (page: any) => {
   finally { if (bound) await new Promise<void>(resolve => socket.close(() => resolve())); }
 };
 try {
-  relay = await startProxyRelay({ ...profile.proxy, port: Number(profile.proxy.port) });
+  if (profile.proxy.type === "https") throw new Error("HTTPS cannot be used by the local proxy relay");
+  relay = await startProxyRelay({ ...profile.proxy, type: profile.proxy.type, port: Number(profile.proxy.port) });
   const prefs = {}; hardenBrowserPreferences(prefs); hardenPreferences(prefs);
   applyBasicPrivacyPreferences(prefs, config.environments.find(e => e.profileId === profile.id)!);
   mkdirSync(join(temp, "Default"), { recursive: true }); writeFileSync(join(temp, "Default", "Preferences"), JSON.stringify(prefs));
-  const launcher = new Launcher({ store, dataRoot: temp, basicPrivacy: config, binaryPath: settings.browserPath });
+  const launcher = new Launcher({ localService: true, store, dataRoot: temp, basicPrivacy: config, binaryPath: settings.browserPath });
   const args = launcher.buildArgs(profile, 0, temp, [], relay.port, true);
   child = Bun.spawn([settings.browserPath, ...args, `--log-net-log=${logPath}`], { stdout: "ignore", stderr: "ignore", windowsHide: true });
   let port = ""; const deadline = Date.now() + 10000;

@@ -4,8 +4,8 @@ import{restoreReviewedLingxing}from'./remote-reviewed-session';
 import {readFileSync,existsSync}from'node:fs';import{join}from'node:path';import{WpsCliClient,invokeWpsCli}from'./wps-cli-sync';import{WpsSessionClient}from'./wps-session-sync';import{WpsCellClient}from'./wps-cell-sync';import{WpsAttachmentClient,decodeSessionTransfer}from'./wps-attachment-sync';import{validateTransfer}from'./local-transfer';import{applySessionToEndpoint,bundleTabUrls}from'./session';import{chromium}from'playwright-core';import{readCredential as readCrossPlatformCredential}from'./wps-credential';
 export function uploadedSeed(id:string,payload:any,version:string){
  if(!/^[a-zA-Z0-9_-]{1,80}$/.test(id))throw Error('账号编号无效');
- const data=validateTransfer(payload);if(data.profiles.length!==1||data.profiles[0].profile.id!==id)throw Error('上传包与账号编号不一致，未接入远程');
- const item=data.profiles[0],p=item.profile;if(p.engine==='firefox')throw Error('这个账号使用火狐内核，暂未接入当前远程内核');
+ const data=validateTransfer(payload);const [item]=data.profiles;if(data.profiles.length!==1||!item||item.profile.id!==id)throw Error('上传包与账号编号不一致，未接入远程');
+ const p=item.profile;if(p.engine==='firefox')throw Error('这个账号使用火狐内核，暂未接入当前远程内核');
  if(p.proxy&&!['http','socks5'].includes(p.proxy.type))throw Error('这个代理类型暂未接入远程转接；没有改成直连');
  const session=JSON.parse(item.sessionBundle);if(!session.cookies.length&&!(session.origins||[]).some((o:any)=>o.localStorage?.length||o.indexedDB?.length))throw Error('上传包没有可用登录状态，未创建空白远程账号');
  return {accountId:id,name:p.name,version,profile:{ua:p.ua,timezone:p.timezone,screenWidth:p.screenWidth,screenHeight:p.screenHeight,proxy:p.proxy,fingerprintSeed:p.fingerprintSeed},session,extensions:data.extensions,urls:[p.platform||bundleTabUrls(item.sessionBundle)[0]||'about:blank']};

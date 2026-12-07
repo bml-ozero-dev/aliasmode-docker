@@ -1,16 +1,18 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { CloudApiError } from "./cloud-client.ts";
-import { CloudBrowserCoordinator, observeBrowserTargets } from "./cloud-browser.ts";
+import { CloudBrowserCoordinator, watchBrowserStorage } from "./cloud-browser.ts";
 import type { OpenProfileResponse, PortableProfileV1 } from "./contracts/cloud-v1.ts";
+import type { Profile } from "./types.ts";
 import { BrowserLaunchError, Launcher as ProductionLauncher } from "./launcher.ts";
 import { PendingSyncQueue } from "./pending-sync.ts";
 import { PlaywrightWorkerError } from "./playwright-runtime.ts";
-import { decodePortableProfile } from "./portable-profile.ts";
-import { sessionBundleSignature, SessionRestoreError } from "./session.ts";
+import { decodePortableProfile, encodePortableProfile } from "./portable-profile.ts";
+import { completeProfileFingerprint } from "./firefox-config.ts";
+import { keepUnreadableOrigins, sessionBundleSignature, SessionRestoreError } from "./session.ts";
 import { ProfileStore } from "./store.ts";
 import { handleUiRequest } from "./ui.ts";
 
@@ -72,28 +74,32 @@ function setup(options: {
   verifyWebSockets?: string[];
   expectedHeadless?: boolean;
   nativeSessionAvailable?: boolean;
+  nativeTabsRestored?: boolean;
   platform?: string;
   proxy?: PortableProfileV1["profile"]["proxy"];
   session?: PortableProfileV1["session"];
   accountId?: () => string;
   heartbeatMs?: number;
-  dirtyMonitorMs?: number;
+  storageCheckpoints?: boolean;
   checkpointDebounceMs?: number;
   checkpointMinIntervalMs?: number;
+  cloudCheckpointIntervalMs?: number;
+  cloudCheckpointSoonMs?: number;
   setIntervalFn?: (fn: () => void, ms: number) => unknown;
   clearIntervalFn?: (handle: unknown) => void;
   watchPaths?: string[];
   watchPath?: (path: string, dirty: () => void) => { close(): void };
-  observeTargets?: (endpoint: string, onTarget: (origin: string | null) => void) => { close(): void };
 } = {}) {
   const events: string[] = [];
   const logs: string[] = [];
   const navigatedUrls: string[][] = [];
+  const nativeNavigations: Array<{ urls: string[]; replacePages?: boolean }> = [];
   const navigateEndpoints: string[] = [];
   const restoreEndpoints: string[] = [];
   const captureSeeds: any[] = [];
   const startOptionsSeen: any[] = [];
   let cloudSessionSignature: string | null = null;
+  let newIdentityMarker: string | null = null;
   const store = new ProfileStore(":memory:");
   const queuePath = join(mkdtempSync(join(tmpdir(), "aliasmode-cloud-browser-")), "pending.sqlite");
   const queue = new PendingSyncQueue(queuePath, new Uint8Array(32).fill(5));
@@ -213,6 +219,19 @@ function setup(options: {
     recordCloudSession(_profileId: string, signature: string | null) {
       cloudSessionSignature = signature;
     },
+    // The marker sits in the profile's data folder, so a reset deletes it.
+    async resetUserData() {
+      events.push("reset");
+      newIdentityMarker = null;
+      cloudSessionSignature = null;
+    },
+    newIdentityApplied(_profileId: string, token: string) {
+      return newIdentityMarker === token;
+    },
+    recordNewIdentity(_profileId: string, token: string) {
+      events.push("new-identity-marker");
+      newIdentityMarker = token;
+    },
     failedStartGeneration(error: unknown) {
       return error === retainedStartFailure
         ? { debugPort: 9222, startedAt: 1000 }
@@ -228,6 +247,7 @@ function setup(options: {
         autoNavigate: false,
         restoreLocalSession: false,
         sessionBaseVersion: -1,
+        keepAliveWithoutWindows: true,
       });
       expect(startOptions.headless).toBe(options.expectedHeadless);
       expect(queue.getOpen(profileId, "account1")?.phase).toBe("opening");
@@ -246,8 +266,14 @@ function setup(options: {
       }
       return {
         ws: "ws://browser", port: 9222,
-        nativeSessionRestored: !!startOptions.restoreLastSession && !!options.nativeSessionAvailable,
+        nativeSessionRestored: !!startOptions.restoreLastSession && !!options.nativeSessionAvailable &&
+          options.nativeTabsRestored !== false,
+        nativeSessionLoaded: !!startOptions.restoreLastSession && !!options.nativeSessionAvailable,
       };
+    },
+    async navigate(_ws: string, urls: string[], replacePages?: boolean) {
+      events.push("navigate");
+      nativeNavigations.push({ urls: [...urls], ...(replacePages === undefined ? {} : { replacePages }) });
     },
     async stop(profileId: string) {
       events.push("stop");
@@ -265,7 +291,6 @@ function setup(options: {
         ? "alive" as const
         : "generation_changed" as const;
     },
-    async pageTargetFingerprint() { return "[]"; },
     browserStorageWatchPaths() { return options.watchPaths ?? []; },
     async active() { return options.activeResult ?? true; },
     async verifyRunningIdentity(profileId: string) {
@@ -283,13 +308,14 @@ function setup(options: {
     accountId: options.accountId ?? (() => "account1"),
     deviceId: () => "device1",
     heartbeatMs: options.heartbeatMs ?? 0,
-    dirtyMonitorMs: options.dirtyMonitorMs ?? 0,
+    storageCheckpoints: options.storageCheckpoints ?? false,
     checkpointDebounceMs: options.checkpointDebounceMs,
     checkpointMinIntervalMs: options.checkpointMinIntervalMs,
+    cloudCheckpointIntervalMs: options.cloudCheckpointIntervalMs,
+    cloudCheckpointSoonMs: options.cloudCheckpointSoonMs,
     setIntervalFn: options.setIntervalFn,
     clearIntervalFn: options.clearIntervalFn,
     watchPath: options.watchPath,
-    observeTargets: options.observeTargets ?? (() => ({ close() {} })),
     log(message) {
       logs.push(message);
     },
@@ -318,6 +344,7 @@ function setup(options: {
     imports,
     logs,
     navigatedUrls,
+    nativeNavigations,
     navigateEndpoints,
     restoreEndpoints,
     captureSeeds,
@@ -326,6 +353,7 @@ function setup(options: {
     queue,
     closeCalls: () => closeCalls,
     abandonCalls: () => abandonCalls,
+    newIdentityMarker: () => newIdentityMarker,
     getProfileCalls: () => getProfileCalls,
     startCalls: () => startCalls,
     startedProxy: () => startedProxy,
@@ -339,17 +367,27 @@ function setup(options: {
   };
 }
 
-const VALID_DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+/** The roster reconciles closed browsers beside its Cloud fetch; wait for that too. */
+async function rosterReconciled(coordinator: CloudBrowserCoordinator) {
+  const roster = await coordinator.listRoster();
+  await (coordinator as any).rosterReconcile;
+  return roster;
+}
+
+const VALID_DESKTOP_UA ="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 const TEST_BINARY = "approved test browser binary";
 const TEST_BINARY_SHA256 = createHash("sha256").update(TEST_BINARY).digest("hex");
 
-type CloudTestEngine = "chromium" | "firefox";
+type CloudTestEngine = "chromium" | "firefox" | "chromium155";
 
 function productionCloudPayload(engine: CloudTestEngine, profileId: string): OpenProfileResponse["payload"] {
   const base = payload();
   base.profile.id = profileId;
   base.profile.ua = VALID_DESKTOP_UA;
   if (engine === "chromium") return base;
+  if (engine === "chromium155") {
+    return { schemaVersion: 3, profile: { ...base.profile, chromiumRuntime: "aliasmode" }, session: base.session };
+  }
   return {
     schemaVersion: 2,
     profile: {
@@ -357,8 +395,8 @@ function productionCloudPayload(engine: CloudTestEngine, profileId: string): Ope
       engine: "firefox",
       firefox: {
         version: 1,
-        runtimeVersion: "152.0.4-beta.30",
-        config: { "navigator.userAgent": "Mozilla/5.0 Firefox/152.0", timezone: "UTC" },
+        runtimeVersion: "156.0.1-beta.36",
+        config: { "navigator.userAgent": "Mozilla/5.0 Firefox/156.0", timezone: "UTC" },
       },
     },
     session: base.session,
@@ -391,9 +429,12 @@ async function runProductionCloudPreflight(
     expectedBinarySha256: engine === "chromium" ? pin : TEST_BINARY_SHA256,
     expectedFirefoxBinarySha256: engine === "firefox" ? pin : TEST_BINARY_SHA256,
     dataRoot: join(root, "profiles"),
-    hostPlatform: "darwin",
+    // Linux on ARM has no Chromium 155 build, so that payload must stop at the host preflight.
+    hostPlatform: engine === "chromium155" ? "linux" : "darwin",
     hostArch: "arm64",
     spawn: failAtNativeBoundary,
+    // A Windows persona on this macOS host reads the Windows font pack; no download here.
+    ensureFirefoxFontPack: async (packRoot, pack) => join(packRoot, pack.os),
     firefoxRuntime: {
       reserve: async () => failAtNativeBoundary(),
       start: async () => { throw new Error("Firefox owner start should not run"); },
@@ -415,7 +456,7 @@ async function runProductionCloudPreflight(
     accountId: () => "account1",
     deviceId: () => "device1",
     heartbeatMs: 0,
-    dirtyMonitorMs: 0,
+    storageCheckpoints: false,
     readSession: async () => JSON.stringify({ cookies: [] }),
     applySession: async () => {},
   });
@@ -468,6 +509,19 @@ test("dashboard Cloud preflight distinguishes missing engine pins before native 
   }
 }, 30_000);
 
+test("Cloud opens a Chromium 155 beta payload on the beta runtime, never CloakBrowser", async () => {
+  // The Linux ARM host proves routing: CloakBrowser would reach the spawn boundary,
+  // while the beta runtime stops at its host preflight.
+  const beta = await runProductionCloudPreflight("chromium155", TEST_BINARY_SHA256);
+  try {
+    expect(beta.status).toBe(500);
+    expect(beta.result.error).toContain(new BrowserLaunchError("preflight", "chromium155_host").guidance!);
+    expect(beta.boundaryCalls).toBe(0);
+  } finally {
+    beta.cleanup();
+  }
+});
+
 test("legacy Chromium and native Firefox Cloud profiles preflight independently", async () => {
   const root = mkdtempSync(join(tmpdir(), "aliasmode-cloud-two-engine-"));
   try {
@@ -496,16 +550,8 @@ test("legacy Chromium and native Firefox Cloud profiles preflight independently"
   }
 });
 
-test("Firefox Cloud checkpoints use owner polling and preserve V2 through offline close", async () => {
-  let cdpObservers = 0;
-  let polls = 0;
-  const state = setup({
-    closeTransportFailure: true,
-    dirtyMonitorMs: 2_000,
-    setIntervalFn: () => ({}),
-    clearIntervalFn: () => {},
-    observeTargets: () => { cdpObservers++; return { close() {} }; },
-  });
+test("Firefox Cloud checkpoints preserve V2 through offline close", async () => {
+  const state = setup({ closeTransportFailure: true });
   const options = (state.coordinator as any).options;
   const legacy = payload();
   const firefoxPayload = {
@@ -514,7 +560,7 @@ test("Firefox Cloud checkpoints use owner polling and preserve V2 through offlin
     profile: {
       ...legacy.profile,
       engine: "firefox",
-      firefox: { version: 1, runtimeVersion: "152.0.4-beta.30", config: { timezone: "UTC" } },
+      firefox: { version: 1, runtimeVersion: "156.0.1-beta.36", config: { timezone: "UTC" } },
     },
   };
   options.cloud.openProfile = async () => ({
@@ -528,22 +574,24 @@ test("Firefox Cloud checkpoints use owner polling and preserve V2 through offlin
     state.store.recordLaunch({ ...state.store.getLaunch("profile1")!, engine: "firefox", ws: endpoint });
     return { ...result, ws: endpoint };
   };
-  options.launcher.pageTargetFingerprint = async () => { polls++; return "[]"; };
   options.applySession = async (ws: string) => { expect(ws).toBe(endpoint); };
   const session = { ...legacy.session, tabs: ["https://x.com/messages"], origins: [] };
   options.readSession = async (ws: string) => { expect(ws).toBe(endpoint); return JSON.stringify(session); };
   try {
     expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
-    expect(cdpObservers).toBe(0);
-    expect(polls).toBeGreaterThan(0);
     const roster = await state.coordinator.listRoster();
     expect(roster.profiles[0]?.engine).toBe("firefox");
     expect(roster.profiles[0]).not.toHaveProperty("debugPort");
+    const migrated = state.store.getProfile("profile1")!;
+    expect(migrated.locale).toBe("en-US");
+    expect(migrated.firefox!.config.fonts).toBeArray();
+    const openingCheckpoint = state.queue.get(state.queue.list("account1")[0]!.id, "account1")!;
+    expect(openingCheckpoint.payload.profile).toEqual(encodePortableProfile(migrated).profile);
     expect(await state.coordinator.close("profile1")).toEqual({ closed: true, sync: "pending" });
     const pending = state.queue.get(state.queue.list("account1")[0]!.id, "account1")!;
     expect(pending.readyToSubmit).toBe(true);
     expect(pending.payload.schemaVersion).toBe(2);
-    expect(pending.payload.profile).toEqual(firefoxPayload.profile);
+    expect(pending.payload.profile).toEqual(encodePortableProfile(migrated).profile);
     expect(pending.payload.session).toEqual(session);
   } finally {
     await state.coordinator.releaseAll(true);
@@ -554,15 +602,25 @@ test("Firefox Cloud checkpoints use owner polling and preserve V2 through offlin
 
 test("Cloud browser creates a portable profile without a local-only fallback", async () => {
   const state = setup();
+  const prefetched: string[][] = [];
+  (state.coordinator as any).options.launcher.prefetchBrowserRuntimes = (profiles: Profile[]) => {
+    prefetched.push(profiles.map((profile) => profile.id));
+  };
   const profile = decodePortableProfile(payload()).profile;
   expect(await state.coordinator.create(profile)).toEqual({ id: "profile1" });
   expect(state.events).toEqual(["cloud-create"]);
   expect(state.store.getProfile("profile1")).toBeNull();
+  // The browser download starts at creation, not at the first open.
+  expect(prefetched).toEqual([["profile1"]]);
   state.queue.close();
   state.store.close();
 });
 test("Cloud browser imports one encoded batch without populating the Local store", async () => {
   const state = setup();
+  const prefetched: string[][] = [];
+  (state.coordinator as any).options.launcher.prefetchBrowserRuntimes = (profiles: Profile[]) => {
+    prefetched.push(profiles.map((profile) => profile.id));
+  };
   const first = decodePortableProfile(payload()).profile;
   first.group = "Sales";
   const second = structuredClone(first);
@@ -581,9 +639,10 @@ test("Cloud browser imports one encoded batch without populating the Local store
   });
   expect(state.events).toEqual(["cloud-import"]);
   expect(state.imports).toHaveLength(1);
+  expect(prefetched).toEqual([["profile1", "profile2"]]);
   expect(state.imports[0]!.destination).toBe("Sales");
   expect(JSON.parse(decodePortableProfile(state.imports[0]!.profiles[0]!).sessionBundle)).toMatchObject(JSON.parse(sessionBundle));
-  expect(state.imports[0]!.profiles.map((item) => decodePortableProfile(item).profile)).toEqual([first, second]);
+  expect(state.imports[0]!.profiles.map((item) => decodePortableProfile(item).profile)).toEqual([first, second].map(completeProfileFingerprint));
   expect(state.store.getProfile("profile1")).toBeNull();
   expect(state.store.getProfile("profile2")).toBeNull();
   state.queue.close();
@@ -772,6 +831,23 @@ test("Cloud open replaces a cached timezone with an explicitly cleared value", a
   state.store.close();
 });
 
+test("the first Cloud checkpoint carries the timezone the launch took from the proxy exit", async () => {
+  const state = setup();
+  const launcher = (state.coordinator as any).options.launcher;
+  const start = launcher.start.bind(launcher);
+  // The launcher saves the proxy exit's timezone before the browser starts.
+  launcher.start = async (profileId: string, ...rest: unknown[]) => {
+    state.store.setTimezone(profileId, "Asia/Tokyo");
+    return start(profileId, ...rest);
+  };
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  const [checkpoint] = state.queue.list("account1");
+  expect(state.queue.get(checkpoint!.id, "account1")!.payload.profile.timezone).toBe("Asia/Tokyo");
+  await state.coordinator.close("profile1");
+  state.queue.close();
+  state.store.close();
+});
+
 test("Cloud browser restores the session and navigates in one attach", async () => {
   const state = setup();
   const result = await state.coordinator.open("profile1", [
@@ -833,6 +909,55 @@ test("Cloud browser suppresses the platform home when the bundle has saved tabs"
   state.store.close();
 });
 
+test("Cloud browser reopens a saved session that holds a nameless cookie", async () => {
+  // `document.cookie = "value"` makes a cookie with an empty name. The browser
+  // reports it, the checkpoint saves it, and the next open must restore it.
+  const nameless = { name: "", value: "nameless-value", domain: "site.example", path: "/" };
+  const state = setup();
+  const options = (state.coordinator as any).options;
+  let savedPayload = payload();
+  options.readSession = async () => JSON.stringify({
+    ...payload().session, cookies: [...payload().session.cookies, nameless], origins: [], tabs: [],
+  });
+  options.cloud.closeOpen = async (_id: string, request: { payload: PortableProfileV1 }) => {
+    savedPayload = structuredClone(request.payload);
+    return { ok: true, status: "accepted", version: 5 };
+  };
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(await state.coordinator.close("profile1")).toEqual({ closed: true, sync: "complete" });
+  expect(savedPayload.session.cookies).toContainEqual(nameless);
+
+  options.cloud.openProfile = async () => ({
+    ok: true, registrationId: "registration2", baseVersion: 5, payload: savedPayload, activeOpens: [],
+  });
+  const restored: string[] = [];
+  options.applySession = async (_ws: string, bundle: string) => { restored.push(bundle); };
+  const reopened = new CloudBrowserCoordinator(options);
+  expect(await reopened.open("profile1", ["--window-size=1200,800"])).toMatchObject({ ok: true });
+  expect(JSON.parse(restored[0]!).cookies).toContainEqual(nameless);
+  await reopened.close("profile1");
+  state.queue.close();
+  state.store.close();
+});
+
+test("Cloud browser reports a payload it cannot store as invalid_payload and logs why", async () => {
+  const state = setup({
+    session: { cookies: [{ name: "token", value: "session-secret-value", domain: "", path: "/" }] },
+  });
+
+  const result = await state.coordinator.open("profile1", ["--window-size=1200,800"]);
+
+  expect(result).toEqual({ ok: false, error: "Cloud profile open failed at payload_restore (invalid_payload)" });
+  expect(state.logs).toContain(
+    "profile1: Cloud open failed at payload_restore (invalid_payload, Error): profile cookie 0 requires non-empty domain and path",
+  );
+  expect(JSON.stringify(state.logs)).not.toContain("session-secret-value");
+  expect(state.events).not.toContain("start");
+  expect(state.abandonCalls()).toBe(1);
+  state.queue.close();
+  state.store.close();
+});
+
 test("Cloud browser keeps the platform home fallback for legacy bundles", async () => {
   const state = setup();
 
@@ -862,7 +987,7 @@ for (const closeMethod of ["managed", "window"] as const) {
       // Browser X happens before any heartbeat capture. Chromium has newer tabs
       // than this opening checkpoint, which must not replace the native session.
       state.setReconcileHook(() => state.store.clearLaunch("profile1"));
-      await state.coordinator.listRoster();
+      await rosterReconciled(state.coordinator);
       expect(state.events).not.toContain("capture");
       expect(savedPayload.session.tabs).toBeUndefined();
       state.setReconcileHook(() => {});
@@ -885,14 +1010,14 @@ for (const closeMethod of ["managed", "window"] as const) {
   });
 }
 
-for (const reason of ["missing files", "newer Cloud session", "explicit URL"] as const) {
+for (const reason of ["missing files", "newer Cloud session", "newer Cloud session and a start URL"] as const) {
   test(`Cloud native restore falls back to portable state for ${reason}`, async () => {
     const state = setup({ nativeSessionAvailable: reason !== "missing files" });
     const options = (state.coordinator as any).options;
     const original = payload();
     options.launcher.recordCloudSession("profile1", sessionBundleSignature(JSON.stringify(original.session)));
     const authoritative = structuredClone(original);
-    if (reason === "newer Cloud session") {
+    if (reason !== "missing files") {
       authoritative.session.tabs = ["https://new.example/", "https://new.example/"];
       options.cloud.openProfile = async () => ({
         ok: true, registrationId: "registration1", baseVersion: 6,
@@ -900,13 +1025,105 @@ for (const reason of ["missing files", "newer Cloud session", "explicit URL"] as
       });
     }
     let restored: unknown;
-    options.applySession = async (_endpoint: string, bundle: string) => { restored = JSON.parse(bundle); };
+    let restoredUrls: readonly string[] = [];
+    options.applySession = async (_endpoint: string, bundle: string, urls: readonly string[]) => {
+      restored = JSON.parse(bundle);
+      restoredUrls = urls;
+    };
     const args = ["--window-size=1200,800"];
-    if (reason === "explicit URL") args.push("https://explicit.example/");
+    if (reason === "newer Cloud session and a start URL") args.push("https://explicit.example/");
     expect((await state.coordinator.open("profile1", args)).ok).toBe(true);
     expect(state.startOptionsSeen[0].restoreLastSession).toBe(reason === "missing files");
     expect(restored).toEqual(authoritative.session);
+    if (reason === "newer Cloud session and a start URL") expect(restoredUrls).toEqual(["https://explicit.example/"]);
+    expect(state.nativeNavigations).toEqual([]);
     await state.coordinator.close("profile1");
+    state.queue.close();
+    state.store.close();
+  });
+}
+
+test("Cloud native restore keeps this device's cookies when Chromium shows no restored page", async () => {
+  const state = setup({ nativeSessionAvailable: true, nativeTabsRestored: false });
+  const options = (state.coordinator as any).options;
+  const original = payload();
+  options.launcher.recordCloudSession("profile1", sessionBundleSignature(JSON.stringify(original.session)));
+  let restored: unknown;
+  options.applySession = async (_endpoint: string, bundle: string) => { restored = JSON.parse(bundle); };
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(state.startOptionsSeen[0]).toMatchObject({ restoreLastSession: true, resetStorage: false });
+  expect(restored).toBeUndefined();
+  expect(state.nativeNavigations).toEqual([{ urls: ["https://x.com/home"], replacePages: true }]);
+  await state.coordinator.close("profile1");
+  state.queue.close();
+  state.store.close();
+});
+
+test("Cloud open with a start URL and no restored page opens saved tabs and the URL over this device's cookies", async () => {
+  const session = { ...payload().session, tabs: ["https://x.com/messages"] };
+  const state = setup({ nativeSessionAvailable: true, nativeTabsRestored: false, session });
+  const options = (state.coordinator as any).options;
+  options.launcher.recordCloudSession("profile1", sessionBundleSignature(JSON.stringify(session)));
+  let restored: unknown;
+  options.applySession = async (_endpoint: string, bundle: string) => { restored = JSON.parse(bundle); };
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800", "https://explicit.example/"])).ok).toBe(true);
+  expect(restored).toBeUndefined();
+  expect(state.nativeNavigations).toEqual([
+    { urls: ["https://x.com/messages", "https://explicit.example/"], replacePages: true },
+  ]);
+  await state.coordinator.close("profile1");
+  state.queue.close();
+  state.store.close();
+});
+
+// Local API and MCP opens pass a start URL. It must not swap this device's newer session for the Cloud copy.
+test("Cloud open with a start URL keeps this device's session and opens the URL beside it", async () => {
+  const state = setup({ nativeSessionAvailable: true });
+  const options = (state.coordinator as any).options;
+  options.launcher.recordCloudSession("profile1", sessionBundleSignature(JSON.stringify(payload().session)));
+  let restored: unknown;
+  options.applySession = async (_endpoint: string, bundle: string) => { restored = JSON.parse(bundle); };
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800", "https://explicit.example/"])).ok).toBe(true);
+  expect(state.startOptionsSeen[0]).toMatchObject({ restoreLastSession: true, resetStorage: false });
+  expect(restored).toBeUndefined();
+  expect(state.nativeNavigations).toEqual([{ urls: ["https://explicit.example/"] }]);
+  await state.coordinator.close("profile1");
+  state.queue.close();
+  state.store.close();
+});
+
+test("Cloud open with a start URL reports a failed page open but keeps the session", async () => {
+  const state = setup({ nativeSessionAvailable: true });
+  const options = (state.coordinator as any).options;
+  options.launcher.recordCloudSession("profile1", sessionBundleSignature(JSON.stringify(payload().session)));
+  options.launcher.navigate = async () => { throw new Error("page did not load"); };
+  const result = await state.coordinator.open("profile1", ["--window-size=1200,800", "https://explicit.example/"]);
+  expect(result.ok).toBe(true);
+  expect(result.warning).toContain("startup navigation failed");
+  expect(state.events).not.toContain("restore");
+  // The next open must still trust this device's session.
+  expect(options.launcher.matchesCloudSession("profile1", sessionBundleSignature(JSON.stringify(payload().session)))).toBe(true);
+  await state.coordinator.close("profile1");
+  state.queue.close();
+  state.store.close();
+});
+
+for (const readable of [true, false]) {
+  test(`Cloud native restore ${readable ? "reuses a readable" : "skips another Windows account's"} cookie key`, async () => {
+    const state = setup({ nativeSessionAvailable: true });
+    const logs: string[] = [];
+    const options = { ...(state.coordinator as any).options, log: (message: string) => logs.push(message) };
+    options.launcher.nativeSessionReadable = async () => readable;
+    const original = payload();
+    options.launcher.recordCloudSession("profile1", sessionBundleSignature(JSON.stringify(original.session)));
+    let restored: unknown;
+    options.applySession = async (_endpoint: string, bundle: string) => { restored = JSON.parse(bundle); };
+    const coordinator = new CloudBrowserCoordinator(options);
+    expect((await coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+    expect(state.startOptionsSeen[0].restoreLastSession).toBe(readable);
+    expect(restored).toEqual(readable ? undefined : original.session);
+    expect(logs.some((message) => message.includes("another Windows account"))).toBe(!readable);
+    await coordinator.close("profile1");
     state.queue.close();
     state.store.close();
   });
@@ -1166,7 +1383,7 @@ test("Cloud heartbeat releases a retained restoring registration after manual br
   state.store.close();
 });
 
-test("terminal running heartbeat retries a failed capture without an external close", async () => {
+test("terminal running heartbeat stops a browser whose capture fails and parks its last checkpoint", async () => {
   const state = setup({
     heartbeatMs: 60_000,
     closeConflict: true,
@@ -1174,30 +1391,158 @@ test("terminal running heartbeat retries a failed capture without an external cl
     clearIntervalFn: () => {},
   });
   const options = (state.coordinator as any).options;
-  const readSession = options.readSession;
   try {
     expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
     options.cloud.heartbeat = async () => { throw new CloudApiError("stale", "version_conflict", 409); };
-    options.readSession = async () => { throw new Error("capture failed"); };
-    await state.coordinator.heartbeatOnce("profile1");
-    expect(state.store.getLaunch("profile1")).not.toBeNull();
-    expect(state.queue.getOpen("profile1", "account1")?.phase).toBe("running");
-    expect(state.queue.getOpen("profile1", "account1")?.cleanupMode).toBeUndefined();
-    expect(state.closeCalls()).toBe(0);
-    expect(state.abandonCalls()).toBe(0);
-    expect((state.coordinator as any).timers.has("profile1")).toBe(true);
+    options.cloud.openProfile = async () => { throw new CloudApiError("open elsewhere", "profile_open", 409); };
+    let captures = 0;
+    options.readSession = async () => { captures++; throw new Error("capture failed"); };
 
-    options.readSession = readSession;
     await state.coordinator.heartbeatOnce("profile1");
+
+    // One retry, then the browser stops; another device's newer copy is not overwritten.
+    expect(captures).toBe(2);
     expect(state.store.getLaunch("profile1")).toBeNull();
     expect((state.coordinator as any).timers.has("profile1")).toBe(false);
+    expect(state.queue.getOpen("profile1", "account1")).toBeNull();
     expect(state.queue.list("account1")).toMatchObject([{ readyToSubmit: true, status: "conflict" }]);
+    const parked = state.queue.get(state.queue.list("account1")[0]!.id, "account1")!;
+    expect(parked.payload.session.cookies).toEqual(payload().session.cookies);
+    expect(state.abandonCalls()).toBe(0);
+    // The parked-session notice covers this profile, not "not saved to Cloud yet".
+    const [roster] = (await rosterReconciled(state.coordinator)).profiles;
+    expect(roster?.parkedSession).toBeDefined();
+    expect(roster?.cloudUnsavedSince).toBeUndefined();
   } finally {
-    options.readSession = readSession;
     await state.coordinator.releaseAll(true);
     state.queue.close();
     state.store.close();
   }
+});
+
+test("Cloud keeps a running browser open when its lease lapses during laptop sleep", async () => {
+  const state = setup({ heartbeatMs: 60_000, setIntervalFn: () => ({}), clearIntervalFn: () => {} });
+  const cloud = (state.coordinator as any).options.cloud;
+  // Cloud's rule: a heartbeat gap longer than the 120 s lease abandons the registration.
+  let now = 0;
+  const lastHeartbeat = new Map<string, number>([["registration1", 0]]);
+  const renewed: string[] = [];
+  cloud.heartbeat = async (registrationId: string) => {
+    renewed.push(registrationId);
+    if (now - lastHeartbeat.get(registrationId)! > 120_000) {
+      lastHeartbeat.set(registrationId, -Infinity);
+      throw new CloudApiError("The open registration expired.", "version_conflict", 409);
+    }
+    lastHeartbeat.set(registrationId, now);
+    return { ok: true, revoked: false, activeOpens: [] };
+  };
+  const closed: string[] = [];
+  cloud.closeOpen = async (registrationId: string, request: { expectedVersion: number }) => {
+    closed.push(registrationId);
+    return { ok: true, status: "accepted", version: request.expectedVersion + 1 };
+  };
+  try {
+    expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+    cloud.openProfile = async () => {
+      lastHeartbeat.set("registration2", now);
+      return freshOpen("registration2");
+    };
+    now = 60_000;
+    await state.coordinator.heartbeatOnce("profile1");
+    const checkpoint = state.queue.list("account1");
+    expect(checkpoint).toMatchObject([{ readyToSubmit: false }]);
+    const savedBeforeSleep = state.queue.get(checkpoint[0]!.id, "account1")!.payload;
+
+    now += 30 * 60_000; // lid closed for 30 minutes
+    await state.coordinator.heartbeatOnce("profile1");
+    expect(state.events).not.toContain("stop");
+    expect(state.store.getLaunch("profile1")).not.toBeNull();
+    expect(state.queue.getOpen("profile1", "account1")).toMatchObject({ registrationId: "registration2", phase: "running" });
+    expect((state.coordinator as any).timers.has("profile1")).toBe(true);
+    const [moved] = state.queue.list("account1");
+    expect(state.queue.get(moved!.id, "account1")).toMatchObject({
+      registrationId: "registration2",
+      readyToSubmit: false,
+      payload: savedBeforeSleep,
+    });
+
+    now += 60_000;
+    await state.coordinator.heartbeatOnce("profile1");
+    expect(renewed).toEqual(["registration1", "registration1", "registration2"]);
+    expect(await state.coordinator.close("profile1")).toEqual({ closed: true, sync: "complete" });
+    expect(closed).toEqual(["registration2"]);
+    expect(state.abandonCalls()).toBe(0);
+  } finally {
+    await state.coordinator.releaseAll(true);
+    state.queue.close();
+    state.store.close();
+  }
+});
+
+test("Cloud retries a lapsed lease while the network is not back after a wake", async () => {
+  const state = setup({ heartbeatMs: 60_000, setIntervalFn: () => ({}), clearIntervalFn: () => {} });
+  const cloud = (state.coordinator as any).options.cloud;
+  try {
+    expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+    cloud.heartbeat = async () => { throw new CloudApiError("The open registration expired.", "version_conflict", 409); };
+    cloud.openProfile = async () => { throw new TypeError("fetch failed"); };
+
+    await state.coordinator.heartbeatOnce("profile1");
+    expect(state.events).not.toContain("stop");
+    expect(state.queue.getOpen("profile1", "account1")).toMatchObject({ registrationId: "registration1", phase: "running" });
+    expect((state.coordinator as any).timers.has("profile1")).toBe(true);
+
+    cloud.openProfile = async () => freshOpen("registration2");
+    await state.coordinator.heartbeatOnce("profile1");
+    expect(state.events).not.toContain("stop");
+    expect(state.queue.getOpen("profile1", "account1")).toMatchObject({ registrationId: "registration2", phase: "running" });
+  } finally {
+    await state.coordinator.releaseAll(true);
+    state.queue.close();
+    state.store.close();
+  }
+});
+
+test.each([
+  ["an expired access token", 401, "authentication_required"],
+  ["throttling", 429, "rate_limited"],
+] as const)("Cloud keeps a browser whose lease lapsed when the renewal meets %s", async (_case, status, code) => {
+  const state = setup({ heartbeatMs: 60_000, setIntervalFn: () => ({}), clearIntervalFn: () => {} });
+  const cloud = (state.coordinator as any).options.cloud;
+  try {
+    expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+    cloud.heartbeat = async () => { throw new CloudApiError("The open registration expired.", "version_conflict", 409); };
+    cloud.openProfile = async () => { throw new CloudApiError("try again", code, status); };
+
+    await state.coordinator.heartbeatOnce("profile1");
+    expect(state.events).not.toContain("stop");
+    expect(state.store.getLaunch("profile1")).not.toBeNull();
+    expect(state.queue.getOpen("profile1", "account1")).toMatchObject({ registrationId: "registration1", phase: "running" });
+  } finally {
+    await state.coordinator.releaseAll(true);
+    state.queue.close();
+    state.store.close();
+  }
+});
+
+test.each([
+  ["another device holds the profile", async () => { throw new CloudApiError("open elsewhere", "profile_open", 409); }, 0],
+  ["someone else saved the profile", async () => freshOpen("registration2", 5), 1],
+] as const)("Cloud closes a browser whose lease lapsed when %s", async (_case, reopen, abandons) => {
+  const state = setup({ closeConflict: true });
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  const cloud = (state.coordinator as any).options.cloud;
+  cloud.heartbeat = async () => { throw new CloudApiError("The open registration expired.", "version_conflict", 409); };
+  cloud.openProfile = reopen;
+
+  await state.coordinator.heartbeatOnce("profile1");
+
+  expect(state.events).toContain("stop");
+  expect(state.store.getLaunch("profile1")).toBeNull();
+  expect(state.queue.getOpen("profile1", "account1")).toBeNull();
+  expect(state.abandonCalls()).toBe(abandons);
+  state.queue.close();
+  state.store.close();
 });
 
 test.each([
@@ -1217,12 +1562,14 @@ test.each([
         operation, responseCategory: responseCategory as any,
       });
     };
-    await expect(state.coordinator.close("profile1")).rejects.toThrow("Cloud session capture failed (timeout); browser left open");
+    expect(await state.coordinator.close("profile1")).toEqual({ closed: true, sync: "complete", captureFailed: true });
     expect(state.logs.some((line) => line.includes(`Cloud session capture failed (timeout, PlaywrightWorkerError, stage=${stage}, elapsedMs=`))).toBe(true);
     expect(JSON.stringify(state.logs)).not.toContain("private");
-    expect(state.store.getLaunch("profile1")).not.toBeNull();
-    expect((state.coordinator as any).timers.has("profile1")).toBe(true);
-    expect(state.closeCalls()).toBe(0);
+    // A timed-out capture is not retried, so a close stays within one worker time limit.
+    expect(state.logs.filter((line) => line.includes("stage=")).length).toBe(1);
+    expect(state.store.getLaunch("profile1")).toBeNull();
+    expect((state.coordinator as any).timers.has("profile1")).toBe(false);
+    expect(state.closeCalls()).toBe(1);
     expect(state.abandonCalls()).toBe(0);
   } finally {
     options.readSession = readSession;
@@ -1268,10 +1615,11 @@ test("Cloud roster reconciles a manually closed browser from its latest checkpoi
   state.events.length = 0;
   state.setReconcileHook(() => state.store.clearLaunch("profile1"));
 
-  const roster = await state.coordinator.listRoster();
+  await rosterReconciled(state.coordinator);
 
-  expect(state.events).toEqual(["reconcile", "cloud-close", "cloud-list"]);
-  expect(roster.profiles[0]?.running).toBe(false);
+  expect(state.events.filter((event) => event !== "cloud-list")).toEqual(["reconcile", "cloud-close"]);
+  expect(state.events).toContain("cloud-list");
+  expect((await state.coordinator.listRoster()).profiles[0]?.running).toBe(false);
   expect(state.queue.getOpen("profile1", "account1")).toBeNull();
   expect(state.queue.list("account1")).toEqual([]);
   expect(state.closeCalls()).toBe(1);
@@ -1280,25 +1628,120 @@ test("Cloud roster reconciles a manually closed browser from its latest checkpoi
   state.store.close();
 });
 
-test("Cloud roster polls cannot accelerate the heartbeat no-page confirmation", async () => {
+test("Cloud roster polls decrypt a pending close once and still show it as this device's", async () => {
+  const state = setup();
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(state.queue.list("account1")).toHaveLength(1);
+  const get = state.queue.get.bind(state.queue);
+  let decrypts = 0;
+  (state.queue as any).get = (...args: Parameters<typeof get>) => { decrypts++; return get(...args); };
+
+  for (let poll = 0; poll < 3; poll++) {
+    const roster = await rosterReconciled(state.coordinator);
+    expect(roster.profiles[0]).toMatchObject({ id: "profile1", running: true, lockedBy: null });
+  }
+  expect(decrypts).toBe(1);
+
+  await state.coordinator.close("profile1");
+  state.queue.close();
+  state.store.close();
+});
+
+const notBlocked = <T>(work: Promise<T>) =>
+  Promise.race([work, Bun.sleep(1_000).then(() => "blocked" as const)]);
+
+test("Cloud roster returns while a closed browser's session upload is still pending", async () => {
+  const state = setup();
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  const options = (state.coordinator as any).options;
+  const closeOpen = options.cloud.closeOpen;
+  let finishUpload: (() => void) | undefined;
+  options.cloud.closeOpen = async (...args: unknown[]) => {
+    await new Promise<void>((resolve) => { finishUpload = resolve; });
+    return closeOpen(...args);
+  };
+  state.setReconcileHook(() => state.store.clearLaunch("profile1"));
+
+  const first = state.coordinator.listRoster();
+  while (!finishUpload) await Bun.sleep(1);
+  expect(await notBlocked(first)).not.toBe("blocked");
+  const during = await notBlocked(state.coordinator.listRoster());
+  expect(during).not.toBe("blocked");
+  expect(during !== "blocked" && during.profiles[0]).toMatchObject({ running: false, lockedBy: null });
+  // The finalized session stays queued until Cloud accepts it.
+  expect(state.queue.list("account1")).toMatchObject([{ profileId: "profile1", readyToSubmit: true }]);
+
+  finishUpload();
+  await (state.coordinator as any).rosterReconcile;
+  expect(state.closeCalls()).toBe(1);
+  expect(state.queue.getOpen("profile1", "account1")).toBeNull();
+  expect(state.queue.list("account1")).toEqual([]);
+  state.queue.close();
+  state.store.close();
+});
+
+test("Cloud open and close upload only their own profile's pending session", async () => {
+  const state = setup();
+  state.queue.enqueue({
+    accountId: "account1", profileId: "profile2", registrationId: "other-registration",
+    expectedVersion: 4, payload: { ...payload(), profile: { ...payload().profile, id: "profile2" } },
+  });
+  const uploaded: string[] = [];
+  (state.coordinator as any).options.cloud.closeOpen = async (registrationId: string) => {
+    uploaded.push(registrationId);
+    return { ok: true, status: "accepted", version: 5 };
+  };
+
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect((await state.coordinator.close("profile1")).closed).toBe(true);
+
+  expect(uploaded).not.toContain("other-registration");
+  expect(uploaded.length).toBeGreaterThan(0);
+  expect(state.queue.list("account1")).toMatchObject([{ profileId: "profile2", readyToSubmit: true }]);
+  state.queue.close();
+  state.store.close();
+});
+
+test("Cloud roster is not held by a slow close of an open browser", async () => {
+  const state = setup();
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  const options = (state.coordinator as any).options;
+  const readSession = options.readSession;
+  let finishCapture: (() => void) | undefined;
+  options.readSession = async (...args: unknown[]) => {
+    await new Promise<void>((resolve) => { finishCapture = resolve; });
+    return readSession(...args);
+  };
+
+  const closing = state.coordinator.close("profile1");
+  while (!finishCapture) await Bun.sleep(1);
+  expect(await notBlocked(state.coordinator.listRoster())).not.toBe("blocked");
+
+  finishCapture();
+  expect(await closing).toEqual({ closed: true, sync: "complete" });
+  await (state.coordinator as any).rosterReconcile;
+  expect(state.closeCalls()).toBe(1);
+  expect(state.queue.list("account1")).toEqual([]);
+  state.queue.close();
+  state.store.close();
+});
+
+test("Cloud roster polls cannot accelerate the closed-window confirmation", async () => {
   const state = setup({ hasPageTargets: false });
   expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
   state.events.length = 0;
 
-  await state.coordinator.heartbeatOnce("profile1");
-  expect(state.events).toEqual(["heartbeat", "capture"]);
-  state.events.length = 0;
+  await state.coordinator.checkWindowsOnce("profile1");
+  await state.coordinator.checkWindowsOnce("profile1");
+  const firstRoster = await rosterReconciled(state.coordinator);
+  const secondRoster = await rosterReconciled(state.coordinator);
 
-  const firstRoster = await state.coordinator.listRoster();
-  const secondRoster = await state.coordinator.listRoster();
-
-  expect(state.events).toEqual(["reconcile", "cloud-list", "reconcile", "cloud-list"]);
+  expect([...state.events].sort()).toEqual(["cloud-list", "cloud-list", "reconcile", "reconcile"]);
   expect(firstRoster.profiles[0]?.running).toBe(true);
   expect(secondRoster.profiles[0]?.running).toBe(true);
   expect(state.queue.getOpen("profile1", "account1")).not.toBeNull();
 
-  await state.coordinator.heartbeatOnce("profile1");
-  await Bun.sleep(0);
+  await state.coordinator.checkWindowsOnce("profile1");
   expect(state.store.getLaunch("profile1")).toBeNull();
   expect(state.queue.getOpen("profile1", "account1")).toBeNull();
   state.queue.close();
@@ -1324,6 +1767,24 @@ test("Cloud roster backfills the proxy cache for profiles this device never open
 
   state.queue.close();
   state.store.close();
+});
+
+test("the roster's proxy cache never rewrites a profile while it opens or closes", async () => {
+  const state = setup({ proxy: { type: "http", host: "203.0.113.9", port: "8080", user: "u", pass: "p" } });
+  let release!: () => void;
+  const transition = (state.coordinator as any).withProfileTransition("profile1", () => new Promise<void>((resolve) => { release = resolve; }));
+  try {
+    await state.coordinator.listRoster();
+    await (state.coordinator as any).proxyBackfillTask;
+    expect(state.getProfileCalls()).toBe(1);
+    // The open owns the row until it records its launch; the next poll fills the cache.
+    expect(state.store.getProfile("profile1")).toBeNull();
+  } finally {
+    release();
+    await transition;
+    state.queue.close();
+    state.store.close();
+  }
 });
 
 test("a live profile edit forces the next checkpoint to re-encode the payload", async () => {
@@ -1438,9 +1899,9 @@ test("Cloud roster reconciliation does not release a replacement registration", 
     });
   });
 
-  await state.coordinator.listRoster();
+  await rosterReconciled(state.coordinator);
 
-  expect(state.events).toEqual(["reconcile", "cloud-list"]);
+  expect([...state.events].sort()).toEqual(["cloud-list", "reconcile"]);
   expect(state.queue.getOpen("profile1", "account1")?.registrationId).toBe("replacement-registration");
   expect(state.abandonCalls()).toBe(0);
   state.queue.close();
@@ -1464,7 +1925,7 @@ test("Cloud stopped checkpoint finalization cannot delete a replacement registra
     throw new Error("offline");
   };
 
-  await state.coordinator.listRoster();
+  await rosterReconciled(state.coordinator);
 
   expect(state.queue.getOpen("profile1", "account1")?.registrationId).toBe("replacement-registration");
   state.queue.close();
@@ -1503,43 +1964,104 @@ test("Cloud heartbeat records confirmed browser death", async () => {
   state.store.close();
 });
 
-test("Cloud heartbeat requires two consecutive no-page observations before closing", async () => {
+test("Cloud saves and stops a browser after its last window closed", async () => {
   const state = setup({ hasPageTargets: false });
+  const options = (state.coordinator as any).options;
   expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  const fresh = { name: "auth_token", value: "fresh-login", domain: ".x.com", path: "/" };
+  const readSession = options.readSession;
+  options.readSession = async (...args: unknown[]) => {
+    await readSession(...args);
+    return JSON.stringify({ cookies: [fresh], origins: [] });
+  };
+  let closedSession: any;
+  const closeOpen = options.cloud.closeOpen;
+  options.cloud.closeOpen = async (registrationId: string, request: any) => {
+    closedSession = request.payload.session;
+    return closeOpen(registrationId, request);
+  };
   state.events.length = 0;
 
-  await state.coordinator.heartbeatOnce("profile1");
-
-  expect(state.events).toEqual(["heartbeat", "capture"]);
+  await state.coordinator.checkWindowsOnce("profile1");
+  await state.coordinator.checkWindowsOnce("profile1");
+  expect(state.events).toEqual([]);
   expect(state.store.getLaunch("profile1")).not.toBeNull();
-  expect(state.queue.getOpen("profile1", "account1")).not.toBeNull();
 
-  await state.coordinator.heartbeatOnce("profile1");
-  await Bun.sleep(0);
+  await state.coordinator.checkWindowsOnce("profile1");
 
-  expect(state.events.slice(-4)).toEqual(["reconcile", "capture", "stop", "cloud-close"]);
+  expect(state.events).toEqual(["reconcile", "capture", "stop", "cloud-close"]);
+  expect(closedSession.cookies).toEqual([fresh]);
   expect(state.store.getLaunch("profile1")).toBeNull();
   expect(state.queue.getOpen("profile1", "account1")).toBeNull();
+  expect(state.queue.list("account1")).toEqual([]);
   expect(state.coordinator.diagnostics().map((event) => event.type)).toEqual(
-    expect.arrayContaining(["no_page_observed", "no_page_close_requested"]),
+    expect.arrayContaining(["no_page_observed", "no_page_close_requested", "session_synced"]),
   );
   state.queue.close();
   state.store.close();
 });
 
-test("Cloud heartbeat resets no-page confirmation after a visible page returns", async () => {
+test("Cloud stops a windowless browser at once when its capture fails and keeps the last checkpoint", async () => {
+  const state = setup({ hasPageTargets: false });
+  const options = (state.coordinator as any).options;
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  const checkpoint = { name: "auth_token", value: "checkpoint", domain: ".x.com", path: "/" };
+  options.readSession = async () => JSON.stringify({ cookies: [checkpoint], origins: [] });
+  await state.coordinator.heartbeatOnce("profile1");
+  options.readSession = async () => {
+    state.events.push("capture");
+    throw new PlaywrightWorkerError("timeout", "capture timed out");
+  };
+  let closedSession: any;
+  const closeOpen = options.cloud.closeOpen;
+  options.cloud.closeOpen = async (registrationId: string, request: any) => {
+    closedSession = request.payload.session;
+    return closeOpen(registrationId, request);
+  };
+  state.events.length = 0;
+
+  for (let check = 0; check < 3; check++) await state.coordinator.checkWindowsOnce("profile1");
+
+  expect(state.events).toEqual(["reconcile", "capture", "stop", "cloud-close"]);
+  expect(closedSession.cookies).toEqual([checkpoint]);
+  expect(state.store.getLaunch("profile1")).toBeNull();
+  expect(state.queue.getOpen("profile1", "account1")).toBeNull();
+  expect(state.logs).toContain("profile1: Cloud capture failed; stopped the browser and kept the last saved copy");
+  state.queue.close();
+  state.store.close();
+});
+
+test("Cloud leaves a browser open when its capture fails after a page came back", async () => {
   const state = setup();
-  const observations = [false, true, false];
+  const options = (state.coordinator as any).options;
+  const observations = [false, false, false, true];
+  options.launcher.hasPageTargets = async () => observations.shift() ?? true;
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  options.readSession = async () => {
+    state.events.push("capture");
+    throw new PlaywrightWorkerError("timeout", "capture timed out");
+  };
+  state.events.length = 0;
+
+  for (let check = 0; check < 3; check++) await state.coordinator.checkWindowsOnce("profile1");
+
+  expect(state.events).toEqual(["reconcile", "capture"]);
+  expect(state.store.getLaunch("profile1")).not.toBeNull();
+  expect(state.queue.getOpen("profile1", "account1")?.cleanupMode).toBeUndefined();
+  state.queue.close();
+  state.store.close();
+});
+
+test("Cloud keeps the browser of a script that closes every page and opens a new one", async () => {
+  const state = setup();
+  const observations = [false, false, true, false, false, true];
   (state.coordinator as any).options.launcher.hasPageTargets = async () => observations.shift()!;
   expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
   state.events.length = 0;
 
-  await state.coordinator.heartbeatOnce("profile1");
-  await state.coordinator.heartbeatOnce("profile1");
-  await state.coordinator.heartbeatOnce("profile1");
-  await Bun.sleep(0);
+  for (let check = 0; check < 6; check++) await state.coordinator.checkWindowsOnce("profile1");
 
-  expect(state.events.filter((event) => event === "cloud-close")).toEqual([]);
+  expect(state.events).toEqual([]);
   expect(state.store.getLaunch("profile1")).not.toBeNull();
   expect(state.queue.getOpen("profile1", "account1")).not.toBeNull();
   await state.coordinator.releaseAll(true);
@@ -1547,164 +2069,169 @@ test("Cloud heartbeat resets no-page confirmation after a visible page returns",
   state.store.close();
 });
 
-test("Cloud target observer reports page creates, navigations, and destruction", () => {
-  const originalWebSocket = globalThis.WebSocket;
-  class FakeWebSocket {
-    static latest: FakeWebSocket;
-    readonly listeners = new Map<string, Set<(event: any) => void>>();
-    readonly sent: string[] = [];
-    closed = false;
+test("Cloud window checks leave the app's Close alone", async () => {
+  const state = setup({ hasPageTargets: false });
+  const options = (state.coordinator as any).options;
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  const readSession = options.readSession;
+  let finishCapture: (() => void) | undefined;
+  options.readSession = async (...args: unknown[]) => {
+    await new Promise<void>((resolve) => { finishCapture = resolve; });
+    return readSession(...args);
+  };
+  state.events.length = 0;
 
-    constructor(readonly endpoint: string) {
-      FakeWebSocket.latest = this;
-    }
+  const closing = state.coordinator.close("profile1");
+  while (!finishCapture) await Bun.sleep(1);
+  for (let check = 0; check < 3; check++) await state.coordinator.checkWindowsOnce("profile1");
+  finishCapture();
 
-    addEventListener(type: string, listener: (event: any) => void) {
-      const listeners = this.listeners.get(type) ?? new Set();
-      listeners.add(listener);
-      this.listeners.set(type, listeners);
-    }
-
-    removeEventListener(type: string, listener: (event: any) => void) {
-      this.listeners.get(type)?.delete(listener);
-    }
-
-    send(message: string) { this.sent.push(message); }
-    close() { this.closed = true; }
-    emit(type: string, event: any) {
-      for (const listener of this.listeners.get(type) ?? []) listener(event);
-    }
-  }
-
-  try {
-    (globalThis as any).WebSocket = FakeWebSocket;
-    const events: Array<string | null> = [];
-    const observer = observeBrowserTargets("ws://browser", (origin) => events.push(origin));
-    const socket = FakeWebSocket.latest!;
-    socket.emit("open", {});
-    expect(socket.sent.map((message) => JSON.parse(message))).toEqual([{
-      id: 1,
-      method: "Target.setDiscoverTargets",
-      params: { discover: true },
-    }]);
-
-    const emitMessage = (message: unknown) => socket.emit("message", { data: JSON.stringify(message) });
-    emitMessage({ method: "Target.targetCreated", params: { targetInfo: {
-      targetId: "page-1", type: "page", url: "https://x.com/home",
-    } } });
-    emitMessage({ method: "Target.targetInfoChanged", params: { targetInfo: {
-      targetId: "page-1", type: "page", url: "https://x.com/messages",
-    } } });
-    emitMessage({ method: "Target.targetCreated", params: { targetInfo: {
-      targetId: "internal", type: "page", url: "chrome://ungoogled-first-run/",
-    } } });
-    emitMessage({ method: "Target.targetCreated", params: { targetInfo: {
-      targetId: "worker", type: "service_worker", url: "https://x.com/sw.js",
-    } } });
-    emitMessage({ method: "Target.targetDestroyed", params: { targetId: "worker" } });
-    emitMessage({ method: "Target.targetDestroyed", params: { targetId: "internal" } });
-    emitMessage({ method: "Target.targetDestroyed", params: { targetId: "page-1" } });
-
-    expect(events).toEqual([
-      "https://x.com",
-      "https://x.com",
-      null,
-      null,
-      null,
-    ]);
-    observer.close();
-    expect(socket.closed).toBe(true);
-    emitMessage({ method: "Target.targetCreated", params: { targetInfo: {
-      targetId: "late", type: "page", url: "https://late.example/",
-    } } });
-    expect(events).toHaveLength(5);
-  } finally {
-    (globalThis as any).WebSocket = originalWebSocket;
-  }
+  expect(await closing).toEqual({ closed: true, sync: "complete" });
+  expect(state.events).toEqual(["reconcile", "capture", "stop", "cloud-close"]);
+  expect(state.coordinator.diagnostics().map((event) => event.type)).not.toContain("no_page_close_requested");
+  state.queue.close();
+  state.store.close();
 });
 
-test("Cloud production timers do not arm the fast dirty monitor", async () => {
+test("Cloud production timers arm the heartbeat, the window check and the storage watch", async () => {
   const state = setup();
   const intervals: number[] = [];
+  const watched: string[] = [];
   const options = {
     ...(state.coordinator as any).options,
     heartbeatMs: 60_000,
-    dirtyMonitorMs: undefined,
+    storageCheckpoints: undefined,
     setIntervalFn: (_fn: () => void, ms: number) => {
       intervals.push(ms);
       return intervals.length;
     },
     clearIntervalFn: () => {},
+    watchPath: (path: string) => { watched.push(path); return { close() {} }; },
   };
+  options.launcher.browserStorageWatchPaths = () => ["local-storage"];
   const coordinator = new CloudBrowserCoordinator(options);
 
   expect((await coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
-  expect(intervals).toEqual([60_000]);
+  expect(intervals).toEqual([60_000, 2_000]);
+  expect(watched).toEqual(["local-storage"]);
 
   await coordinator.close("profile1");
   state.queue.close();
   state.store.close();
 });
 
-test("Cloud dirty monitor coalesces storage changes and captures target changes without Cloud calls", async () => {
-  const state = setup();
+test("a background checkpoint refused as busy retries the change and logs no capture failure", async () => {
   const storageDirty: Array<() => void> = [];
-  let pollTargets!: () => void;
-  let fingerprint = "targets:1";
-  let watcherCloses = 0;
-  let sessionValue = "storage-change";
-  const options = (state.coordinator as any).options;
-  (state.coordinator as any).dirtyMonitorMs = 10;
-  (state.coordinator as any).checkpointDebounceMs = 1;
-  (state.coordinator as any).checkpointMinIntervalMs = 0;
-  options.launcher.browserStorageWatchPaths = () => ["cookies", "local-storage", "indexed-db"];
-  options.launcher.pageTargetFingerprint = async () => fingerprint;
-  options.watchPath = (_path: string, onDirty: () => void) => {
-    storageDirty.push(onDirty);
-    return { close() { watcherCloses++; } };
-  };
-  options.setIntervalFn = (fn: () => void) => {
-    pollTargets = fn;
-    return { unref() {} };
-  };
-  options.clearIntervalFn = () => {};
-  options.readSession = async () => {
-    state.events.push("capture");
-    return JSON.stringify({
-      cookies: [{ name: "auth_token", value: sessionValue, domain: ".x.com", path: "/" }],
-      origins: [],
-    });
+  const state = setup({
+    storageCheckpoints: true,
+    checkpointDebounceMs: 5,
+    checkpointMinIntervalMs: 20,
+    watchPaths: ["local-storage"],
+    watchPath: (_path: string, onDirty: () => void) => {
+      storageDirty.push(onDirty);
+      return { close() {} };
+    },
+  });
+  const calls: unknown[] = [];
+  (state.coordinator as any).options.readSession = async (_endpoint: string, _seed: unknown, options?: unknown) => {
+    calls.push(options);
+    if (calls.length === 1) throw new PlaywrightWorkerError("busy", "Playwright workers are busy");
+    return JSON.stringify({ cookies: [], origins: [], tabs: ["https://x.com/home"] });
   };
 
   expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
-  const initialId = state.queue.list("account1")[0]?.id;
-  state.events.length = 0;
-  (state.coordinator as any).startDirtyMonitor("profile1");
-  await Bun.sleep(0);
+  storageDirty[0]!();
+  for (let attempt = 0; attempt < 200 && calls.length < 2; attempt++) await Bun.sleep(5);
 
-  expect(storageDirty).toHaveLength(3);
+  // The second capture came from the re-armed monitor, not from a new storage event.
+  expect(calls).toEqual([{ background: true }, { background: true }]);
+  expect(state.logs.some((line) => line.includes("Cloud session capture failed"))).toBe(false);
+  const diagnostics = (state.coordinator as any).diagnosticEvents.snapshot() as Array<{ type: string }>;
+  expect(diagnostics.some((event) => event.type === "checkpoint_capture_failed")).toBe(false);
+  await state.coordinator.close("profile1");
+});
+
+test("Cloud storage writes checkpoint the open tabs once per debounce and at most once per interval", async () => {
+  const storageDirty: Array<() => void> = [];
+  let watcherCloses = 0;
+  const state = setup({
+    session: {
+      cookies: [],
+      origins: [
+        { origin: "https://closed.example", localStorage: [{ name: "token", value: "saved" }] },
+        { origin: "https://web.telegram.org", localStorage: [{ name: "dc", value: "1" }] },
+      ],
+    },
+    storageCheckpoints: true,
+    checkpointDebounceMs: 30,
+    checkpointMinIntervalMs: 400,
+    watchPaths: ["local-storage", "indexed-db"],
+    watchPath: (_path: string, onDirty: () => void) => {
+      storageDirty.push(onDirty);
+      return { close() { watcherCloses++; } };
+    },
+  });
+  let login = 0;
+  const options = (state.coordinator as any).options;
+  options.readSession = async (_endpoint: string, seed: unknown) => {
+    state.events.push("capture");
+    state.captureSeeds.push(seed);
+    return JSON.stringify({
+      cookies: [],
+      origins: [{ origin: "https://web.telegram.org", localStorage: [{ name: "account1", value: `login-${++login}` }] }],
+      tabs: ["https://web.telegram.org/k/"],
+    });
+  };
+  const checkpoint = () => state.queue.get(state.queue.list("account1")[0]!.id, "account1")!.payload.session;
+  const captures = () => state.events.filter((event) => event === "capture").length;
+  const waitForCaptures = async (count: number) => {
+    for (let attempt = 0; attempt < 200 && captures() < count; attempt++) await Bun.sleep(5);
+  };
+
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(storageDirty).toHaveLength(2);
+  state.captureSeeds.length = 0;
   for (const dirty of storageDirty) dirty();
-  await Bun.sleep(15);
-  const storageId = state.queue.list("account1")[0]?.id;
-  expect(state.events).toEqual(["capture"]);
-  expect(storageId).not.toBe(initialId);
+  await Bun.sleep(10);
+  expect(captures()).toBe(0);
+  await waitForCaptures(1);
+  expect(captures()).toBe(1);
+  // Only open tabs are read; every other origin keeps its saved storage.
+  expect(state.captureSeeds).toEqual([{
+    origins: [],
+    openTabsOnly: true,
+    saved: [
+      { origin: "https://closed.example", localStorage: [{ name: "token", value: "saved" }] },
+      { origin: "https://web.telegram.org", localStorage: [{ name: "dc", value: "1" }] },
+    ],
+  }]);
+  expect(checkpoint().origins).toEqual([
+    { origin: "https://closed.example", localStorage: [{ name: "token", value: "saved" }] },
+    { origin: "https://web.telegram.org", localStorage: [{ name: "account1", value: "login-1" }] },
+  ]);
   expect(state.events).not.toContain("heartbeat");
   expect(state.events).not.toContain("cloud-close");
 
-  sessionValue = "target-change";
-  fingerprint = "targets:2";
-  pollTargets();
-  await Bun.sleep(15);
-  expect(state.events).toEqual(["capture", "capture"]);
-  expect(state.queue.list("account1")[0]?.id).not.toBe(storageId);
+  const burstAt = Date.now();
+  for (let burst = 0; burst < 5; burst++) {
+    storageDirty.at(-1)!();
+    await Bun.sleep(5);
+  }
+  await Bun.sleep(60);
+  expect(captures()).toBe(1);
+  await waitForCaptures(2);
+  expect(captures()).toBe(2);
+  expect(Date.now() - burstAt).toBeGreaterThanOrEqual(300);
+  await Bun.sleep(450);
+  expect(captures()).toBe(2);
+  expect(checkpoint().origins?.[1]).toEqual({ origin: "https://web.telegram.org", localStorage: [{ name: "account1", value: "login-2" }] });
 
   await state.coordinator.close("profile1");
   expect(watcherCloses).toBe(storageDirty.length);
-  const capturesAfterClose = state.events.filter((event) => event === "capture").length;
+  const capturesAfterClose = captures();
   storageDirty[0]!();
-  pollTargets();
-  await Bun.sleep(5);
-  expect(state.events.filter((event) => event === "capture")).toHaveLength(capturesAfterClose);
+  await Bun.sleep(60);
+  expect(captures()).toBe(capturesAfterClose);
   state.queue.close();
   state.store.close();
 });
@@ -1716,11 +2243,10 @@ test("Cloud dirty monitor retires capture-generated callbacks and rearms fresh s
   let finishFirst!: () => void;
   const firstCapture = new Promise<void>((resolve) => { finishFirst = resolve; });
   const options = (state.coordinator as any).options;
-  (state.coordinator as any).dirtyMonitorMs = 10;
+  (state.coordinator as any).storageCheckpoints = true;
   (state.coordinator as any).checkpointDebounceMs = 1;
   (state.coordinator as any).checkpointMinIntervalMs = 0;
   options.launcher.browserStorageWatchPaths = () => ["cookies"];
-  options.launcher.pageTargetFingerprint = async () => "targets";
   options.watchPath = (_path: string, onDirty: () => void) => {
     storageDirty.push(onDirty);
     return { close() {} };
@@ -1765,11 +2291,10 @@ test("capture-generated storage events do not create an unchanged-checkpoint loo
   const storageDirty: Array<() => void> = [];
   let captures = 0;
   const options = (state.coordinator as any).options;
-  (state.coordinator as any).dirtyMonitorMs = 10;
+  (state.coordinator as any).storageCheckpoints = true;
   (state.coordinator as any).checkpointDebounceMs = 1;
   (state.coordinator as any).checkpointMinIntervalMs = 0;
   options.launcher.browserStorageWatchPaths = () => ["cookies"];
-  options.launcher.pageTargetFingerprint = async () => "targets";
   options.watchPath = (_path: string, onDirty: () => void) => {
     storageDirty.push(onDirty);
     return { close() {} };
@@ -1798,16 +2323,42 @@ test("capture-generated storage events do not create an unchanged-checkpoint loo
   state.store.close();
 });
 
+test("Cloud heartbeat skips the full capture while storage watchers are live, except every tenth beat", async () => {
+  const state = setup();
+  let captures = 0;
+  const options = (state.coordinator as any).options;
+  (state.coordinator as any).storageCheckpoints = true;
+  options.launcher.browserStorageWatchPaths = () => ["cookies"];
+  options.watchPath = () => ({ close() {} });
+  options.setIntervalFn = () => ({ unref() {} });
+  options.clearIntervalFn = () => {};
+  options.readSession = async () => {
+    captures++;
+    return JSON.stringify({ ...payload().session, origins: [] });
+  };
+
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  (state.coordinator as any).startDirtyMonitor("profile1");
+  const before = captures;
+  for (let beat = 1; beat <= 9; beat++) await state.coordinator.heartbeatOnce("profile1");
+  expect(captures).toBe(before);
+  await state.coordinator.heartbeatOnce("profile1");
+  expect(captures).toBe(before + 1);
+
+  await state.coordinator.close("profile1");
+  state.queue.close();
+  state.store.close();
+});
+
 test("Cloud heartbeat retires its capture watcher generation before reading storage", async () => {
   const state = setup();
   const storageDirty: Array<() => void> = [];
   let captures = 0;
   const options = (state.coordinator as any).options;
-  (state.coordinator as any).dirtyMonitorMs = 10;
+  (state.coordinator as any).storageCheckpoints = true;
   (state.coordinator as any).checkpointDebounceMs = 1;
   (state.coordinator as any).checkpointMinIntervalMs = 0;
   options.launcher.browserStorageWatchPaths = () => ["cookies"];
-  options.launcher.pageTargetFingerprint = async () => "targets";
   options.watchPath = (_path: string, onDirty: () => void) => {
     storageDirty.push(onDirty);
     return { close() {} };
@@ -1823,6 +2374,8 @@ test("Cloud heartbeat retires its capture watcher generation before reading stor
   expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
   (state.coordinator as any).startDirtyMonitor("profile1");
   await Bun.sleep(0);
+  // With live watchers only every tenth heartbeat runs a full capture; make this one it.
+  (state.coordinator as any).dirtyMonitors.get("profile1").heartbeats = 9;
 
   await state.coordinator.heartbeatOnce("profile1");
   await Bun.sleep(20);
@@ -1838,24 +2391,21 @@ test("Cloud heartbeat retires its capture watcher generation before reading stor
   state.store.close();
 });
 
-test("Cloud dirty monitor latches one target change while a capture is running", async () => {
+test("Cloud dirty monitor latches one live edit while a capture is running", async () => {
   const state = setup();
-  let onTarget!: (origin: string | null) => void;
+  const storageDirty: Array<() => void> = [];
   let finishFirst!: () => void;
   const firstCapture = new Promise<void>((resolve) => { finishFirst = resolve; });
   let captures = 0;
   const options = (state.coordinator as any).options;
-  (state.coordinator as any).dirtyMonitorMs = 10;
+  (state.coordinator as any).storageCheckpoints = true;
   (state.coordinator as any).checkpointDebounceMs = 1;
   (state.coordinator as any).checkpointMinIntervalMs = 0;
-  options.launcher.browserStorageWatchPaths = () => [];
-  options.launcher.pageTargetFingerprint = async () => "targets";
-  options.observeTargets = (_endpoint: string, target: (origin: string | null) => void) => {
-    onTarget = target;
+  options.launcher.browserStorageWatchPaths = () => ["cookies"];
+  options.watchPath = (_path: string, onDirty: () => void) => {
+    storageDirty.push(onDirty);
     return { close() {} };
   };
-  options.setIntervalFn = () => ({ unref() {} });
-  options.clearIntervalFn = () => {};
   options.readSession = async () => {
     captures++;
     if (captures === 1) await firstCapture;
@@ -1868,11 +2418,11 @@ test("Cloud dirty monitor latches one target change while a capture is running",
   expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
   (state.coordinator as any).startDirtyMonitor("profile1");
   await Bun.sleep(0);
-  onTarget("https://first.example");
+  storageDirty[0]!();
   await Bun.sleep(5);
   expect(captures).toBe(1);
-  onTarget("https://second.example");
-  onTarget("https://second.example");
+  state.coordinator.noteProfileEdited("profile1");
+  state.coordinator.noteProfileEdited("profile1");
   finishFirst();
   for (let attempt = 0; attempt < 100 && captures < 2; attempt++) {
     await Bun.sleep(5);
@@ -1899,67 +2449,19 @@ test("Cloud checkpoint probes every origin from the durable open bundle", async 
 
   await state.coordinator.heartbeatOnce("profile1");
 
+  // The saved storage goes with the seed, so an origin that the worker cannot read keeps it.
   expect(state.captureSeeds.at(-1)).toEqual({
     origins: ["https://closed.example"],
     telegramClient: "k",
+    saved: [{ origin: "https://closed.example", localStorage: [{ name: "token", value: "prior-value" }] }],
   });
   await state.coordinator.releaseAll(true);
   state.queue.close();
   state.store.close();
 });
 
-test("Cloud target observation checkpoints destruction and repeated same-origin events", async () => {
-  let onTarget!: (origin: string | null) => void;
-  let observerCloses = 0;
-  const state = setup({
-    session: {
-      cookies: [],
-      origins: [{
-        origin: "https://closed.example",
-        localStorage: [{ name: "token", value: "prior-value" }],
-      }],
-    },
-    heartbeatMs: 60_000,
-    dirtyMonitorMs: 2_000,
-    checkpointDebounceMs: 0,
-    checkpointMinIntervalMs: 0,
-    setIntervalFn: () => ({}),
-    clearIntervalFn: () => {},
-    observeTargets(_endpoint, target) {
-      onTarget = target;
-      return { close() { observerCloses++; } };
-    },
-  });
-  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
-
-  const emitAndWait = async (origin: string | null, count: number) => {
-    onTarget(origin);
-    for (let attempt = 0; attempt < 20 && state.captureSeeds.length < count; attempt++) {
-      await Bun.sleep(5);
-    }
-    expect(state.captureSeeds).toHaveLength(count);
-  };
-
-  await emitAndWait(null, 1);
-  expect(state.captureSeeds.at(-1)).toEqual({ origins: ["https://closed.example"] });
-
-  await emitAndWait("https://closed.example", 2);
-  expect(state.captureSeeds.at(-1)).toEqual({ origins: ["https://closed.example"] });
-
-  await emitAndWait("https://new.example", 3);
-  expect(state.captureSeeds.at(-1)).toEqual({
-    origins: ["https://closed.example", "https://new.example"],
-  });
-
-  await emitAndWait("https://new.example", 4);
-  await state.coordinator.releaseAll(true);
-  expect(observerCloses).toBe(1);
-  state.queue.close();
-  state.store.close();
-});
-
-test("Cloud target checkpoints preserve ordered duplicate tabs through manual browser death", async () => {
-  let onTarget!: (origin: string | null) => void;
+test("Cloud storage checkpoints preserve ordered duplicate tabs through manual browser death", async () => {
+  const storageDirty: Array<() => void> = [];
   const state = setup({
     session: {
       ...payload().session,
@@ -1967,13 +2469,14 @@ test("Cloud target checkpoints preserve ordered duplicate tabs through manual br
       tabs: ["https://initial.example/"],
     },
     heartbeatMs: 60_000,
-    dirtyMonitorMs: 2_000,
+    storageCheckpoints: true,
     checkpointDebounceMs: 0,
     checkpointMinIntervalMs: 0,
     setIntervalFn: () => ({}),
     clearIntervalFn: () => {},
-    observeTargets(_endpoint, target) {
-      onTarget = target;
+    watchPaths: ["browser-storage"],
+    watchPath(_path, dirty) {
+      storageDirty.push(dirty);
       return { close() {} };
     },
   });
@@ -2002,15 +2505,15 @@ test("Cloud target checkpoints preserve ordered duplicate tabs through manual br
     expect(summary && state.queue.get(summary.id, "account1")?.payload.session.tabs).toEqual(expected);
   };
 
-  onTarget("https://x.com");
+  storageDirty.at(-1)!();
   await waitForTabs(tabs);
 
   tabs = ["https://same.example/b", "https://same.example/a", "https://same.example/b"];
-  onTarget("https://x.com");
+  storageDirty.at(-1)!();
   await waitForTabs(tabs);
 
   tabs = ["https://same.example/a", "https://same.example/a"];
-  onTarget(null);
+  storageDirty.at(-1)!();
   await waitForTabs(tabs);
   expect(captures).toBe(3);
 
@@ -2022,7 +2525,7 @@ test("Cloud target checkpoints preserve ordered duplicate tabs through manual br
   };
   state.setReconcileHook(() => state.store.clearLaunch("profile1"));
 
-  await state.coordinator.listRoster();
+  await rosterReconciled(state.coordinator);
 
   expect(submitted?.session.tabs).toEqual([
     "https://same.example/a",
@@ -2051,9 +2554,8 @@ test("Cloud target checkpoints preserve ordered duplicate tabs through manual br
 test("Cloud heartbeat remains a checkpoint fallback when storage watching is unavailable", async () => {
   const state = setup();
   const options = (state.coordinator as any).options;
-  (state.coordinator as any).dirtyMonitorMs = 10;
+  (state.coordinator as any).storageCheckpoints = true;
   options.launcher.browserStorageWatchPaths = () => ["missing-storage"];
-  options.launcher.pageTargetFingerprint = async () => "targets";
   options.watchPath = () => { throw new Error("unavailable"); };
   options.setIntervalFn = () => ({ unref() {} });
   options.clearIntervalFn = () => {};
@@ -2131,6 +2633,98 @@ test("Cloud heartbeat refreshes its checkpoint during a Cloud outage", async () 
   state.store.close();
 });
 
+test("Cloud close preserves unavailable tabs but accepts intentional tab changes", async () => {
+  const originalTabs = ["https://one.example/", "https://two.example/", "https://one.example/"];
+  for (const capturedTabs of [undefined, ["https://two.example/"], []]) {
+    const state = setup({ session: { cookies: [], origins: [], tabs: originalTabs } });
+    const options = (state.coordinator as any).options;
+    try {
+      expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+      options.launcher.hasPageTargets = async () => capturedTabs !== undefined;
+      const fresh = {
+        cookies: [{ name: "session", value: "fresh", domain: "one.example", path: "/" }],
+        origins: [{ origin: "https://one.example", localStorage: [{ name: "state", value: "fresh" }] }],
+      };
+      options.readSession = async () => JSON.stringify({ ...fresh, ...(capturedTabs === undefined ? {} : { tabs: capturedTabs }) });
+      const expectedTabs = capturedTabs ?? originalTabs;
+      await state.coordinator.heartbeatOnce("profile1");
+      const checkpoint = state.queue.list("account1")[0]!;
+      expect(state.queue.get(checkpoint.id, "account1")?.payload.session).toEqual({ ...fresh, tabs: expectedTabs });
+      options.launcher.hasPageTargets = async () => false;
+      options.readSession = async () => JSON.stringify(fresh);
+      let closedSession: any;
+      const closeOpen = options.cloud.closeOpen;
+      options.cloud.closeOpen = async (registrationId: string, request: any) => {
+        closedSession = request.payload.session;
+        return closeOpen(registrationId, request);
+      };
+      expect(await state.coordinator.close("profile1")).toEqual({ closed: true, sync: "complete" });
+      expect(closedSession).toEqual({ ...fresh, tabs: expectedTabs });
+      const openProfile = options.cloud.openProfile;
+      options.cloud.openProfile = async () => {
+        const opened = await openProfile();
+        return { ...opened, payload: { ...opened.payload, session: closedSession } };
+      };
+      let restoredSession: any;
+      options.applySession = async (_endpoint: string, bundle: string) => { restoredSession = JSON.parse(bundle); };
+      expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+      expect(restoredSession.tabs).toEqual(expectedTabs);
+      await state.coordinator.close("profile1");
+    } finally {
+      state.queue.close();
+      state.store.close();
+    }
+  }
+});
+
+test("Cloud uses immediate native-close tabs before or after Firefox exits", async () => {
+  for (const exited of [false, true]) {
+    const session = { ...payload().session, origins: [], tabs: ["https://older.example/"] };
+    const state = setup({ session, nativeSessionAvailable: true });
+    const options = (state.coordinator as any).options;
+    try {
+      expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+      const launch = state.store.getLaunch("profile1")!;
+      const tabs = ["https://new.example/", "https://two.example/", "https://new.example/"];
+      options.launcher.closedFirefoxTabs = (profileId: string, generation: any) => {
+        expect(profileId).toBe("profile1");
+        expect(generation).toMatchObject({ debugPort: launch.debugPort, startedAt: launch.startedAt });
+        return tabs;
+      };
+      options.launcher.hasPageTargets = async () => false;
+      options.readSession = async () => JSON.stringify({ cookies: session.cookies, origins: [] });
+      let submitted: PortableProfileV1 | undefined;
+      const closeOpen = options.cloud.closeOpen;
+      options.cloud.closeOpen = async (registrationId: string, request: { payload: PortableProfileV1 }) => {
+        submitted = request.payload;
+        return closeOpen(registrationId, request);
+      };
+      if (exited) {
+        state.setReconcileHook(() => state.store.clearLaunch("profile1"));
+        await rosterReconciled(state.coordinator);
+      } else {
+        await state.coordinator.heartbeatOnce("profile1");
+        await state.coordinator.close("profile1");
+      }
+      expect(submitted?.session).toEqual({ ...session, tabs });
+      expect(options.launcher.matchesCloudSession("profile1", sessionBundleSignature(JSON.stringify(submitted!.session)))).toBe(true);
+      expect(state.queue.getOpen("profile1", "account1")).toBeNull();
+      state.setReconcileHook(() => {});
+      options.cloud.openProfile = async () => ({
+        ok: true, registrationId: "registration2", baseVersion: 5, payload: submitted!, activeOpens: [],
+      });
+      const restores = state.restoreEndpoints.length;
+      expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+      expect(state.restoreEndpoints).toHaveLength(restores);
+      expect(state.startOptionsSeen.at(-1).resetStorage).toBe(false);
+      await state.coordinator.close("profile1");
+    } finally {
+      state.queue.close();
+      state.store.close();
+    }
+  }
+});
+
 test("Cloud browser durably captures before confirmed stop and CAS close", async () => {
   const state = setup();
   expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
@@ -2193,6 +2787,9 @@ test("Cloud releaseAll finishes retained cleanup without recapturing", async () 
   expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
   (state.coordinator as any).options.cloud.heartbeat = async () => {
     throw new CloudApiError("stale", "version_conflict", 409);
+  };
+  (state.coordinator as any).options.cloud.openProfile = async () => {
+    throw new CloudApiError("open elsewhere", "profile_open", 409);
   };
 
   await state.coordinator.heartbeatOnce("profile1");
@@ -2872,6 +3469,17 @@ test("Cloud roster excludes the exact registration retained for pending sync", a
   const roster = await state.coordinator.listRoster();
 
   expect(roster.profiles[0]?.lockedBy).toBeNull();
+
+  // The upload can finish while a slow roster is still downloading. Cloud built
+  // that reply before the close, so it still lists this device's registration.
+  const listProfiles = options.cloud.listProfiles;
+  options.cloud.listProfiles = async () => {
+    for (const pending of state.queue.list("account1")) state.queue.remove(pending.id, "account1");
+    return listProfiles();
+  };
+  const afterUpload = await state.coordinator.listRoster();
+
+  expect(afterUpload.profiles[0]?.lockedBy).toBeNull();
   await state.coordinator.releaseAll(true);
   state.queue.close();
   state.store.close();
@@ -3100,7 +3708,7 @@ test("Cloud authentication isolates an uncertain profile and later recovers conf
     expect(state.events).not.toContain("stop");
 
     state.setReconcileHook(() => state.store.clearLaunch("profile1"));
-    await state.coordinator.listRoster();
+    await rosterReconciled(state.coordinator);
 
     expect(state.queue.getOpen("profile1", "account1")).toBeNull();
     expect(state.queue.list("account1")).toEqual([]);
@@ -3266,7 +3874,7 @@ test("Cloud authentication replaces checkpoint monitors after an account switch"
   const state = setup({
     accountId: () => accountId,
     heartbeatMs: 60_000,
-    dirtyMonitorMs: 2_000,
+    storageCheckpoints: true,
     checkpointDebounceMs: 0,
     checkpointMinIntervalMs: 0,
     watchPaths: ["browser-storage"],
@@ -3286,29 +3894,27 @@ test("Cloud authentication replaces checkpoint monitors after an account switch"
   expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
   const internals = state.coordinator as any;
   const firstMonitor = internals.dirtyMonitors.get("profile1");
-  const firstHeartbeat = internals.timers.get("profile1");
+  const firstTimers: number[] = internals.timers.get("profile1");
   expect(firstMonitor).toBeDefined();
-  expect(activeTimers.has(firstHeartbeat)).toBe(true);
+  expect([...activeTimers]).toEqual(firstTimers);
 
   accountId = "account2";
   await state.coordinator.secureAfterAuthentication();
 
   expect(internals.dirtyMonitors.has("profile1")).toBe(false);
   expect(internals.timers.has("profile1")).toBe(false);
-  expect(activeTimers.has(firstMonitor.pollTimer)).toBe(false);
-  expect(activeTimers.has(firstHeartbeat)).toBe(false);
+  expect(activeTimers.size).toBe(0);
   expect(watcherCloses).toBe(1);
 
   accountId = "account1";
   await state.coordinator.resumeAfterAuthentication();
   expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
   const secondMonitor = internals.dirtyMonitors.get("profile1");
-  const secondHeartbeat = internals.timers.get("profile1");
+  const secondTimers: number[] = internals.timers.get("profile1");
   expect(secondMonitor).toBeDefined();
   expect(secondMonitor).not.toBe(firstMonitor);
-  expect(secondHeartbeat).not.toBe(firstHeartbeat);
-  expect(activeTimers.has(secondMonitor.pollTimer)).toBe(true);
-  expect(activeTimers.has(secondHeartbeat)).toBe(true);
+  expect(secondTimers).toHaveLength(2);
+  expect(secondTimers.every((timer) => activeTimers.has(timer) && !firstTimers.includes(timer))).toBe(true);
 
   const capturesBeforeDirtySignal = state.events.filter((event) => event === "capture").length;
   dirtyCallbacks[0]!();
@@ -3587,6 +4193,9 @@ test("version-conflict heartbeat records the terminal conflict class", async () 
   expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
   (state.coordinator as any).options.cloud.heartbeat = async () => {
     throw new CloudApiError("stale", "version_conflict", 409);
+  };
+  (state.coordinator as any).options.cloud.openProfile = async () => {
+    throw new CloudApiError("open elsewhere", "profile_open", 409);
   };
 
   await state.coordinator.heartbeatOnce("profile1");
@@ -4038,4 +4647,643 @@ test("Cloud releaseAll closes several profiles at once", async () => {
   expect(peak).toBeLessThanOrEqual(4);
   state.queue.close();
   state.store.close();
+});
+
+test("Chromium's own network state files do not mark a Cloud profile dirty; cookies and site storage do", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aliasmode-storage-watch-"));
+  const network = join(root, "Default", "Network");
+  const localStorage = join(root, "Default", "Local Storage", "leveldb");
+  const changes: string[] = [];
+  const watchers = [
+    watchBrowserStorage(network, () => changes.push("network")),
+    watchBrowserStorage(localStorage, () => changes.push("local-storage")),
+  ];
+  const settle = async (expected: number) => {
+    for (let i = 0; i < 50 && changes.length < expected; i++) await Bun.sleep(20);
+    await Bun.sleep(150);
+  };
+  try {
+    mkdirSync(join(network, "nested"), { recursive: true });
+    for (const file of ["Network Persistent State", "Reporting and NEL", "Reporting and NEL-journal", "TransportSecurity"]) {
+      writeFileSync(join(network, file), "state");
+    }
+    await settle(0);
+    expect(changes).toEqual([]);
+    writeFileSync(join(network, "Cookies-journal"), "cookie");
+    await settle(1);
+    expect(changes.length).toBeGreaterThan(0);
+    expect(new Set(changes)).toEqual(new Set(["network"]));
+    changes.length = 0;
+    writeFileSync(join(localStorage, "000003.log"), "entry");
+    await settle(1);
+    expect(new Set(changes)).toEqual(new Set(["local-storage"]));
+  } finally {
+    for (const watcher of watchers) watcher.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** A Cloud checkpoint endpoint that saves each upload on top of the version it holds. */
+function liveCheckpoints(state: ReturnType<typeof setup>, version = 4) {
+  const uploads: Array<{ registrationId: string; expectedVersion: number; cookie: string }> = [];
+  let held = version;
+  (state.coordinator as any).options.cloud.checkpointOpen = async (
+    registrationId: string,
+    request: { expectedVersion: number; payload: PortableProfileV1 },
+  ) => {
+    uploads.push({
+      registrationId,
+      expectedVersion: request.expectedVersion,
+      cookie: request.payload.session.cookies[0]?.value ?? "",
+    });
+    if (request.expectedVersion < held) return { ok: true, status: "behind", version: held };
+    held++;
+    return { ok: true, status: "saved", version: held };
+  };
+  return uploads;
+}
+
+/** `login` is the X auth cookie; `other` changes a cookie that is not a login. */
+function changeSession(state: ReturnType<typeof setup>, login: string, other = "") {
+  (state.coordinator as any).options.readSession = async () => {
+    state.events.push("capture");
+    return JSON.stringify({
+      cookies: [
+        { name: "auth_token", value: login, domain: ".x.com", path: "/" },
+        ...(other ? [{ name: "guest_id", value: other, domain: ".x.com", path: "/" }] : []),
+      ],
+      origins: [],
+    });
+  };
+}
+
+function recordCloses(state: ReturnType<typeof setup>) {
+  const closes: number[] = [];
+  (state.coordinator as any).options.cloud.closeOpen = async (_registrationId: string, request: { expectedVersion: number }) => {
+    closes.push(request.expectedVersion);
+    return { ok: true, status: "accepted", version: request.expectedVersion + 1 };
+  };
+  return closes;
+}
+
+function openCheckpoint(state: ReturnType<typeof setup>) {
+  const [summary] = state.queue.list("account1");
+  return summary ? state.queue.get(summary.id, "account1") : null;
+}
+
+test("Cloud saves a changed checkpoint of an open profile and closes on top of it", async () => {
+  const state = setup();
+  const uploads = liveCheckpoints(state);
+  const closes = recordCloses(state);
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+
+  await state.coordinator.heartbeatOnce("profile1");
+  expect(uploads).toEqual([]);
+
+  changeSession(state, "logged-in");
+  await state.coordinator.heartbeatOnce("profile1");
+  expect(uploads).toEqual([{ registrationId: "registration1", expectedVersion: 4, cookie: "logged-in" }]);
+  expect(state.queue.getOpen("profile1", "account1")).toMatchObject({ registrationId: "registration1", expectedVersion: 5 });
+  expect(openCheckpoint(state)).toMatchObject({ expectedVersion: 5, cloudVersion: 5, readyToSubmit: false });
+  expect(state.coordinator.diagnostics().some((event) => event.type === "checkpoint_uploaded")).toBe(true);
+
+  await state.coordinator.heartbeatOnce("profile1");
+  changeSession(state, "logged-in", "visited");
+  await state.coordinator.heartbeatOnce("profile1");
+  // Changed again, but not a login, and the next periodic save is not due yet.
+  expect(uploads).toHaveLength(1);
+  expect(openCheckpoint(state)).toMatchObject({
+    expectedVersion: 5,
+    payload: { session: { cookies: [{ value: "logged-in" }, { value: "visited" }] } },
+  });
+  expect(openCheckpoint(state)?.cloudVersion).toBeUndefined();
+
+  expect(await state.coordinator.close("profile1")).toEqual({ closed: true, sync: "complete" });
+  expect(closes).toEqual([5]);
+  state.queue.close();
+  state.store.close();
+});
+
+test("a login seen by the storage watcher is saved to Cloud soon; other changes wait for the interval", async () => {
+  const storageDirty: Array<() => void> = [];
+  const state = setup({
+    storageCheckpoints: true,
+    checkpointDebounceMs: 5,
+    checkpointMinIntervalMs: 0,
+    cloudCheckpointIntervalMs: 60 * 60_000,
+    cloudCheckpointSoonMs: 0,
+    watchPaths: ["Network"],
+    watchPath: (_path: string, onDirty: () => void) => {
+      storageDirty.push(onDirty);
+      return { close() {} };
+    },
+  });
+  const uploads = liveCheckpoints(state);
+  const waitForUploads = async (count: number) => {
+    for (let attempt = 0; attempt < 200 && uploads.length < count; attempt++) await Bun.sleep(5);
+  };
+  try {
+    expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+    changeSession(state, "login");
+    storageDirty[0]!();
+    await waitForUploads(1);
+    expect(uploads.map((upload) => upload.cookie)).toEqual(["login"]);
+
+    changeSession(state, "login", "browsing");
+    storageDirty.at(-1)!();
+    await Bun.sleep(60);
+    await state.coordinator.heartbeatOnce("profile1");
+    expect(state.queue.get(state.queue.list("account1")[0]!.id, "account1")?.payload.session.cookies[1]?.value).toBe("browsing");
+    expect(uploads).toHaveLength(1);
+
+    changeSession(state, "second-login");
+    // Each capture rearms the storage watchers; only the newest callback is live.
+    storageDirty.at(-1)!();
+    await waitForUploads(2);
+    expect(uploads.map((upload) => [upload.cookie, upload.expectedVersion])).toEqual([["login", 4], ["second-login", 5]]);
+  } finally {
+    await state.coordinator.releaseAll(true);
+    state.queue.close();
+    state.store.close();
+  }
+});
+
+test("a lost checkpoint reply is adopted from Cloud and the session saved on top of it", async () => {
+  const state = setup();
+  const calls: number[] = [];
+  (state.coordinator as any).options.cloud.checkpointOpen = async (_registrationId: string, request: { expectedVersion: number }) => {
+    calls.push(request.expectedVersion);
+    return request.expectedVersion < 6
+      ? { ok: true, status: "behind", version: 6 }
+      : { ok: true, status: "saved", version: 7 };
+  };
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  changeSession(state, "logged-in");
+  await state.coordinator.heartbeatOnce("profile1");
+
+  expect(calls).toEqual([4, 6]);
+  expect(state.queue.getOpen("profile1", "account1")?.expectedVersion).toBe(7);
+  expect(openCheckpoint(state)).toMatchObject({ expectedVersion: 7, cloudVersion: 7 });
+  state.queue.close();
+  state.store.close();
+});
+
+test("a Cloud service without live checkpoints keeps saving the session at close", async () => {
+  const state = setup({ cloudCheckpointIntervalMs: 0, cloudCheckpointSoonMs: 0 });
+  let calls = 0;
+  (state.coordinator as any).options.cloud.checkpointOpen = async () => {
+    calls++;
+    throw new CloudApiError("The route does not exist.", "profile_not_found", 404);
+  };
+  const closes = recordCloses(state);
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  changeSession(state, "first");
+  await state.coordinator.heartbeatOnce("profile1");
+  changeSession(state, "second");
+  await state.coordinator.heartbeatOnce("profile1");
+
+  expect(calls).toBe(1);
+  expect((await rosterReconciled(state.coordinator)).profiles[0]?.cloudUnsavedSince).toBeUndefined();
+  expect(await state.coordinator.close("profile1")).toEqual({ closed: true, sync: "complete" });
+  expect(closes).toEqual([4]);
+  state.queue.close();
+  state.store.close();
+});
+
+test("the roster says an open profile is not saved to Cloud yet while uploads keep failing", async () => {
+  const state = setup({ cloudCheckpointIntervalMs: 0, cloudCheckpointSoonMs: 0 });
+  let offline = true;
+  let calls = 0;
+  (state.coordinator as any).options.cloud.checkpointOpen = async (_registrationId: string, request: { expectedVersion: number }) => {
+    calls++;
+    if (offline) throw new TypeError("fetch failed");
+    return { ok: true, status: "saved", version: request.expectedVersion + 1 };
+  };
+  const unsavedSince = async () => (await rosterReconciled(state.coordinator)).profiles[0]?.cloudUnsavedSince;
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  changeSession(state, "logged-in");
+
+  await state.coordinator.heartbeatOnce("profile1");
+  expect(await unsavedSince()).toBeUndefined();
+  // The session did not change again, but Cloud still lacks it.
+  await state.coordinator.heartbeatOnce("profile1");
+  expect(calls).toBe(2);
+  expect(typeof await unsavedSince()).toBe("number");
+
+  offline = false;
+  await state.coordinator.heartbeatOnce("profile1");
+  expect(calls).toBe(3);
+  expect(await unsavedSince()).toBeUndefined();
+  state.queue.close();
+  state.store.close();
+});
+
+test("a lapsed lease adopts the version this registration saved before its reply was lost", async () => {
+  const state = setup();
+  const cloud = (state.coordinator as any).options.cloud;
+  // Cloud saved the checkpoint as version 5, but its reply never arrived.
+  cloud.checkpointOpen = async () => { throw new TypeError("fetch failed"); };
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  changeSession(state, "logged-in");
+  await state.coordinator.heartbeatOnce("profile1");
+  expect(state.queue.getOpen("profile1", "account1")?.expectedVersion).toBe(4);
+
+  cloud.heartbeat = async () => { throw new CloudApiError("The open registration expired.", "version_conflict", 409, 5); };
+  cloud.openProfile = async () => freshOpen("registration2", 5);
+  await state.coordinator.heartbeatOnce("profile1");
+
+  expect(state.events).not.toContain("stop");
+  expect(state.queue.getOpen("profile1", "account1")).toMatchObject({
+    registrationId: "registration2",
+    expectedVersion: 5,
+    phase: "running",
+  });
+  expect(openCheckpoint(state)).toMatchObject({
+    registrationId: "registration2",
+    expectedVersion: 5,
+    payload: { session: { cookies: [{ value: "logged-in" }] } },
+  });
+  await state.coordinator.releaseAll(true);
+  state.queue.close();
+  state.store.close();
+});
+
+test("opening a profile another device left open says its last changes may be missing", async () => {
+  const state = setup();
+  const cloud = (state.coordinator as any).options.cloud;
+  const openProfile = cloud.openProfile;
+  cloud.openProfile = async () => ({
+    ...(await openProfile()),
+    lapsedOpens: [{
+      registrationId: "registration0",
+      accountId: "account1",
+      memberEmail: "member@example.test",
+      deviceId: "device2",
+      deviceLabel: "Office PC",
+      openedAt: 1,
+      heartbeatAt: 2,
+      checkpointAt: 3,
+    }],
+  });
+
+  const result = await state.coordinator.open("profile1", ["--window-size=1200,800"]);
+  expect(result.ok).toBe(true);
+  expect(result.warning).toContain("Office PC did not close this profile.");
+  state.queue.close();
+  state.store.close();
+});
+
+/** Record the payload of each close that reaches Cloud. */
+function recordClosedPayloads(state: ReturnType<typeof setup>) {
+  const closed: PortableProfileV1[] = [];
+  const cloud = (state.coordinator as any).options.cloud;
+  const closeOpen = cloud.closeOpen;
+  cloud.closeOpen = async (registrationId: string, request: { payload: PortableProfileV1 }) => {
+    closed.push(request.payload);
+    return closeOpen(registrationId, request);
+  };
+  return closed;
+}
+
+test.each([
+  ["a site cannot be read", (options: any) => {
+    options.readSession = async () => {
+      throw new PlaywrightWorkerError("operation_failed", "capture failed", { operation: "origin_storage", outcome: "failed" });
+    };
+  }, "operation_failed", 2],
+  ["the session is too large for the worker", (options: any) => {
+    options.readSession = async () => {
+      throw new PlaywrightWorkerError("invalid_response", "too large", { responseCategory: "stdout_overflow" });
+    };
+  }, "invalid_response", 2],
+  ["the worker crashes", (options: any) => {
+    options.readSession = async () => {
+      throw new PlaywrightWorkerError("runtime_unavailable", "no output", { responseCategory: "empty_stdout" });
+    };
+  }, "runtime_unavailable", 2],
+  // The literal "(failed)" users saw: the relay of a running profile could not be restored.
+  ["the running browser cannot be verified", (options: any) => {
+    options.launcher.verifyRunningIdentity = async () => { throw new BrowserLaunchError("relay_setup"); };
+  }, "failed", 0],
+] as const)("Cloud close stops the browser with the last checkpoint when %s", async (_case, fail, code, reads) => {
+  const state = setup();
+  const options = (state.coordinator as any).options;
+  const closed = recordClosedPayloads(state);
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  changeSession(state, "checkpoint");
+  await state.coordinator.heartbeatOnce("profile1");
+  fail(options);
+  const read = options.readSession;
+  let attempts = 0;
+  options.readSession = async (...args: unknown[]) => { attempts++; return read(...args); };
+
+  expect(await state.coordinator.close("profile1")).toEqual({ closed: true, sync: "complete", captureFailed: true });
+
+  expect(attempts).toBe(reads);
+  expect(state.events).toContain("stop");
+  expect(state.store.getLaunch("profile1")).toBeNull();
+  expect(state.queue.getOpen("profile1", "account1")).toBeNull();
+  expect(state.queue.list("account1")).toEqual([]);
+  // Cloud gets the last checkpoint, and this device's newer state on disk stays tied to it.
+  expect(closed.map((saved) => saved.session.cookies[0]?.value)).toEqual(["checkpoint"]);
+  const { sessionBundle } = decodePortableProfile(closed[0]!);
+  expect(options.launcher.matchesCloudSession("profile1", sessionBundleSignature(sessionBundle))).toBe(true);
+  expect(state.logs).toContain(`profile1: Cloud session capture failed (${code}); stopping the browser with the last saved copy`);
+  expect(typeof (await rosterReconciled(state.coordinator)).profiles[0]?.cloudUnsavedSince).toBe("number");
+  state.queue.close();
+  state.store.close();
+});
+
+test("Cloud close retries a failed capture once and saves the fresh session", async () => {
+  const state = setup();
+  const options = (state.coordinator as any).options;
+  const closed = recordClosedPayloads(state);
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  let reads = 0;
+  options.readSession = async () => {
+    if (++reads === 1) throw new PlaywrightWorkerError("operation_failed", "first read failed", { operation: "cookies" });
+    return JSON.stringify({ cookies: [{ name: "auth_token", value: "fresh", domain: ".x.com", path: "/" }], origins: [] });
+  };
+
+  expect(await state.coordinator.close("profile1")).toEqual({ closed: true, sync: "complete" });
+
+  expect(reads).toBe(2);
+  expect(closed.map((saved) => saved.session.cookies[0]?.value)).toEqual(["fresh"]);
+  expect((await rosterReconciled(state.coordinator)).profiles[0]?.cloudUnsavedSince).toBeUndefined();
+  state.queue.close();
+  state.store.close();
+});
+
+test("after a close without its final capture, the next open restores this device's session and saves it to Cloud", async () => {
+  const state = setup({ nativeSessionAvailable: true });
+  const options = (state.coordinator as any).options;
+  const closed: PortableProfileV1[] = [];
+  options.cloud.closeOpen = async (_registrationId: string, request: { payload: PortableProfileV1 }) => {
+    closed.push(request.payload);
+    return { ok: true, status: "accepted", version: 5 };
+  };
+  const unsavedSince = async () => (await rosterReconciled(state.coordinator)).profiles[0]?.cloudUnsavedSince;
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  changeSession(state, "checkpoint");
+  await state.coordinator.heartbeatOnce("profile1");
+  options.readSession = async () => { throw new PlaywrightWorkerError("timeout", "capture timed out"); };
+  expect(await state.coordinator.close("profile1")).toMatchObject({ closed: true, captureFailed: true });
+  expect(typeof await unsavedSince()).toBe("number");
+
+  // Cloud holds the last checkpoint now; the newer state stayed on this device's disk.
+  options.cloud.openProfile = async () => ({
+    ok: true, registrationId: "registration2", baseVersion: 5, payload: closed[0], activeOpens: [],
+  });
+  const uploads = liveCheckpoints(state, 5);
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(state.startOptionsSeen.at(-1)).toMatchObject({ restoreLastSession: true, resetStorage: false });
+  expect(typeof await unsavedSince()).toBe("number");
+
+  changeSession(state, "newer");
+  await state.coordinator.heartbeatOnce("profile1");
+
+  expect(uploads.map((upload) => upload.cookie)).toEqual(["newer"]);
+  expect(await unsavedSince()).toBeUndefined();
+  await state.coordinator.releaseAll(true);
+  state.queue.close();
+  state.store.close();
+});
+
+test("Cloud close leaves the browser open only when it has no checkpoint to finish with", async () => {
+  const state = setup({ heartbeatMs: 60_000, setIntervalFn: () => ({}), clearIntervalFn: () => {} });
+  const options = (state.coordinator as any).options;
+  try {
+    expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+    state.queue.removeUnreadyCaptures("profile1", "account1", "registration1");
+    options.readSession = async () => { throw new PlaywrightWorkerError("timeout", "capture timed out"); };
+
+    await expect(state.coordinator.close("profile1")).rejects.toThrow(
+      "Could not save this profile's session, so its browser stays open. Try closing it again.",
+    );
+
+    expect(state.logs).toContain("profile1: Cloud session capture failed (timeout); browser left open");
+    expect(state.store.getLaunch("profile1")).not.toBeNull();
+    expect(state.queue.getOpen("profile1", "account1")?.cleanupMode).toBeUndefined();
+    expect((state.coordinator as any).timers.has("profile1")).toBe(true);
+    expect(state.closeCalls()).toBe(0);
+    expect(state.abandonCalls()).toBe(0);
+  } finally {
+    await state.coordinator.releaseAll(true);
+    state.queue.close();
+    state.store.close();
+  }
+});
+
+test("a Cloud capture keeps the checkpoint storage of an origin the worker could not read", async () => {
+  const state = setup({
+    session: {
+      cookies: [],
+      origins: [{ origin: "https://web.telegram.org", localStorage: [{ name: "dc2_auth_key", value: "\"saved\"" }] }],
+    },
+  });
+  const options = (state.coordinator as any).options;
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  // As readSessionInSubprocess does with the worker's list of unreadable origins.
+  options.readSession = async (_endpoint: string, seed: { saved?: any[] }) => keepUnreadableOrigins(JSON.stringify({
+    cookies: [{ name: "auth_token", value: "fresh", domain: ".x.com", path: "/" }],
+    origins: [],
+    unreadableOrigins: ["https://web.telegram.org"],
+  }), seed.saved);
+
+  await state.coordinator.heartbeatOnce("profile1");
+
+  const checkpoint = state.queue.get(state.queue.list("account1")[0]!.id, "account1")!.payload.session;
+  expect(checkpoint.cookies.map((cookie) => cookie.value)).toEqual(["fresh"]);
+  expect(checkpoint.origins).toEqual([
+    { origin: "https://web.telegram.org", localStorage: [{ name: "dc2_auth_key", value: "\"saved\"" }] },
+  ]);
+  state.queue.close();
+  state.store.close();
+});
+
+test("a saved session Cloud refused does not block a new identity here, an upload still under way does, and discarding drops only the refused one", async () => {
+  const state = setup({ closeConflict: true });
+  const parked = await parkRejectedSession(state);
+  expect(state.coordinator.newIdentityBlocked("profile1")).toBeUndefined();
+  const uploading = state.queue.enqueue({ accountId: "account1", profileId: "profile1", registrationId: "r2", expectedVersion: 4, payload: payload(), readyToSubmit: true });
+  expect(state.coordinator.newIdentityBlocked("profile1")).toContain("still saving");
+  state.coordinator.discardSessions("profile1");
+  expect(state.queue.get(parked.id, "account1")).toBeNull();
+  expect(state.queue.get(uploading, "account1")).not.toBeNull();
+  state.queue.close();
+  state.store.close();
+});
+
+test("an open profile's own checkpoint does not block a new identity before its close", async () => {
+  const state = setup();
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(state.queue.list("account1").some((pending) => !pending.readyToSubmit)).toBe(true);
+  expect(state.coordinator.newIdentityBlocked("profile1")).toBeUndefined();
+  await state.coordinator.close("profile1");
+  expect(state.coordinator.newIdentityBlocked("profile1")).toBeUndefined();
+  state.queue.close();
+  state.store.close();
+});
+
+test("a saved session from before a new identity cannot be restored onto the new fingerprint", async () => {
+  const state = setup({ closeConflict: true });
+  const parked = await parkRejectedSession(state);
+  cloudMovedOn(state);
+  const options = (state.coordinator as any).options;
+  const open = options.cloud.openProfile;
+  options.cloud.openProfile = async () => {
+    const opened = await open();
+    return { ...opened, payload: { ...opened.payload, profile: { ...opened.payload.profile, fingerprintSeed: 2 } } };
+  };
+  options.cloud.closeOpen = async () => { throw new Error("must not upload the old session"); };
+  const result = await state.coordinator.restoreParkedSession("profile1");
+  expect(result).toMatchObject({ ok: false, error: expect.stringContaining("new fingerprint") });
+  expect(state.queue.get(parked.id, "account1")?.status).toBe("conflict");
+  expect(state.events.at(-1)).toBe("abandon");
+  state.queue.close();
+  state.store.close();
+});
+
+const NEW_IDENTITY_TOKEN = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+function newIdentitySession(): PortableProfileV1["session"] {
+  return { cookies: [], newIdentity: NEW_IDENTITY_TOKEN };
+}
+
+/** Checkpoint and close uploads of the state's open, as Cloud receives them. */
+function recordUploads(state: ReturnType<typeof setup>) {
+  const uploads: PortableProfileV1[] = [];
+  const cloud = (state.coordinator as any).options.cloud;
+  cloud.checkpointOpen = async (_registrationId: string, request: { expectedVersion: number; payload: PortableProfileV1 }) => {
+    uploads.push(structuredClone(request.payload));
+    return { ok: true, status: "saved", version: request.expectedVersion + 1 };
+  };
+  cloud.closeOpen = async (_registrationId: string, request: { expectedVersion: number; payload: PortableProfileV1 }) => {
+    uploads.push(structuredClone(request.payload));
+    return { ok: true, status: "accepted", version: request.expectedVersion + 1 };
+  };
+  return uploads;
+}
+
+/** Another device opens the copy that Cloud holds now. */
+function deviceOpening(cloudCopy: PortableProfileV1, marker?: string) {
+  const state = setup({ session: cloudCopy.session });
+  if (marker) (state.coordinator as any).options.launcher.recordNewIdentity("profile1", marker);
+  state.events.length = 0;
+  return state;
+}
+
+test("New identity reaches every device: A keeps the token through its reopen, then B and C wipe once each", async () => {
+  // A ran New identity: its marker holds T, and it reopens the empty session that carries T.
+  const a = deviceOpening({ ...payload(), session: newIdentitySession() }, NEW_IDENTITY_TOKEN);
+  const aUploads = recordUploads(a);
+  expect((await a.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(a.events).not.toContain("reset");
+  changeSession(a, "new-login");
+  await a.coordinator.heartbeatOnce("profile1");
+  expect(await a.coordinator.close("profile1")).toMatchObject({ closed: true });
+  // The checkpoint and the close keep exactly T, beside the new session.
+  expect(aUploads.length).toBeGreaterThanOrEqual(2);
+  for (const uploaded of aUploads) expect(uploaded.session.newIdentity).toBe(NEW_IDENTITY_TOKEN);
+  const cloudCopy = aUploads.at(-1)!;
+  expect(cloudCopy.session.cookies[0]!.value).toBe("new-login");
+
+  // B never applied T: it wipes once on open, before its browser starts, and writes the marker.
+  const b = deviceOpening(cloudCopy);
+  const bUploads = recordUploads(b);
+  expect((await b.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(b.events.filter((event) => event === "reset")).toHaveLength(1);
+  expect(b.events.indexOf("reset")).toBeLessThan(b.events.indexOf("new-identity-marker"));
+  expect(b.events.indexOf("new-identity-marker")).toBeLessThan(b.events.indexOf("start"));
+  expect(b.newIdentityMarker()).toBe(NEW_IDENTITY_TOKEN);
+  expect(await b.coordinator.close("profile1")).toMatchObject({ closed: true });
+  // B's open downloaded T, so its own close keeps it for the devices still to come.
+  expect(bUploads.at(-1)!.session.newIdentity).toBe(NEW_IDENTITY_TOKEN);
+  // With the marker, B never wipes again.
+  b.events.length = 0;
+  expect((await b.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(b.events).not.toContain("reset");
+
+  // C still holds old data of the profile, and the marker of an earlier New identity: it wipes once.
+  const c = deviceOpening(bUploads.at(-1)!, "0f8fad5b-d9cb-469f-a165-70867728950e");
+  c.store.upsertProfile(decodePortableProfile(payload()).profile);
+  expect((await c.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(c.events.filter((event) => event === "reset")).toHaveLength(1);
+  expect(c.newIdentityMarker()).toBe(NEW_IDENTITY_TOKEN);
+  expect(await c.coordinator.close("profile1")).toMatchObject({ closed: true });
+  c.events.length = 0;
+  expect((await c.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(c.events).not.toContain("reset");
+});
+
+test("a later New identity's token replaces the earlier one, so a device with the old marker wipes once more", async () => {
+  const t2 = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  const b = deviceOpening({ ...payload(), session: { cookies: [], newIdentity: t2 } }, NEW_IDENTITY_TOKEN);
+  const uploads = recordUploads(b);
+  expect((await b.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(b.events.filter((event) => event === "reset")).toHaveLength(1);
+  expect(b.newIdentityMarker()).toBe(t2);
+  expect(await b.coordinator.close("profile1")).toMatchObject({ closed: true });
+  expect(uploads.at(-1)!.session.newIdentity).toBe(t2);
+});
+
+test("an unreadable New identity marker fails the open and deletes nothing", async () => {
+  const state = deviceOpening({ ...payload(), session: newIdentitySession() });
+  (state.coordinator as any).options.launcher.newIdentityApplied = () => {
+    throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+  };
+  const opened = await state.coordinator.open("profile1", ["--window-size=1200,800"]);
+  expect(opened.ok).toBe(false);
+  expect(state.events).not.toContain("reset");
+  expect(state.events).not.toContain("start");
+  expect(state.logs.some((line) => line.includes("Cloud open failed at new_identity"))).toBe(true);
+});
+
+test("a parked session never carries the token, even one captured during an open that downloaded it", async () => {
+  const state = setup({ closeConflict: true, session: newIdentitySession() });
+  const parked = await parkRejectedSession(state);
+  expect(state.queue.get(parked.id, "account1")!.payload.session.newIdentity).toBe(NEW_IDENTITY_TOKEN);
+  const saved = cloudMovedOn(state);
+  expect(await state.coordinator.restoreParkedSession("profile1")).toEqual({ ok: true, version: 6 });
+  expect(saved[0]!.session.cookies[0]!.value).toBe("rescued-session");
+  expect("newIdentity" in saved[0]!.session).toBe(false);
+});
+
+test("a New identity from another device discards this device's parked sessions", async () => {
+  const state = setup({ closeConflict: true });
+  await parkRejectedSession(state);
+  expect(state.queue.list("account1")).toHaveLength(1);
+  const options = (state.coordinator as any).options;
+  const current = payload();
+  current.session = newIdentitySession();
+  options.cloud.openProfile = async () => {
+    state.events.push("cloud-open");
+    return { ok: true, registrationId: "registration2", baseVersion: 5, payload: current, activeOpens: [] };
+  };
+
+  const opened = await state.coordinator.open("profile1", ["--window-size=1200,800"]);
+  expect(opened.ok).toBe(true);
+  expect(opened.warning ?? "").not.toContain("Cloud rejected it");
+  expect(state.events).toContain("reset");
+  expect(state.queue.list("account1").filter((pending) => pending.status === "conflict")).toEqual([]);
+});
+
+test("a Cloud session without the token never deletes this device's data, even with no marker", async () => {
+  // Another device's normal close, or an older client's upload, carries no token.
+  const state = setup();
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(await state.coordinator.close("profile1")).toMatchObject({ closed: true });
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(state.events).not.toContain("reset");
+  expect(state.newIdentityMarker()).toBeNull();
+});
+
+test("the roster's background refresh never applies a New identity", async () => {
+  const state = setup({ session: newIdentitySession() });
+  await rosterReconciled(state.coordinator);
+  await (state.coordinator as any).proxyBackfillTask;
+  expect(state.getProfileCalls()).toBeGreaterThan(0);
+  expect(state.store.getProfile("profile1")).not.toBeNull();
+  expect(state.events).not.toContain("reset");
+  expect(state.newIdentityMarker()).toBeNull();
 });

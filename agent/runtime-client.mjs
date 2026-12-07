@@ -1,9 +1,8 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { join, win32 } from "node:path";
+import { join, posix } from "node:path";
 import process from "node:process";
-import { promisify } from "node:util";
 import NodeWebSocket from "ws";
 
 export const RUNTIME_PROTOCOL = "aliasmode-runtime-v1";
@@ -13,7 +12,8 @@ const VERSION = process.env.ALIASMODE_APP_VERSION || "0.1.0-beta.32";
 const STARTUP_WAIT_MS = 180_000;
 // Replies can be much larger than requests, e.g. a profile list for a large Cloud workspace.
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
-const execFileAsync = promisify(execFile);
+// Windows and Linux report a tick count. macOS reports the `ps -o lstart=` date.
+const START_IDENTITY = /^(?:\d+|[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4})$/;
 
 function validNonce(value) {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -30,7 +30,7 @@ export function validateRuntimeDescriptor(value, expectedVersion = VERSION) {
     !Number.isInteger(value.port) || value.port < 1 || value.port > 65_535 ||
     !Number.isInteger(value.desktopPid) || value.desktopPid < 1 ||
     !Number.isInteger(value.sidecarPid) || value.sidecarPid < 1 ||
-    typeof value.desktopStartedAt !== "string" || !/^\d+$/.test(value.desktopStartedAt) ||
+    typeof value.desktopStartedAt !== "string" || !START_IDENTITY.test(value.desktopStartedAt) ||
     !ready.has(value.readiness) ||
     !Number.isInteger(value.createdAt) || value.createdAt < 1
   ) {
@@ -39,45 +39,22 @@ export function validateRuntimeDescriptor(value, expectedVersion = VERSION) {
   return value;
 }
 
-export function defaultRuntimeDescriptorPath(env = process.env) {
+/** The XDG data folder that holds the Linux app (aliasmode) and its data (com.aliasmode.desktop). */
+function linuxDataHome(env) {
+  if (env.XDG_DATA_HOME?.startsWith("/")) return env.XDG_DATA_HOME;
+  if (!env.HOME) throw new Error("HOME is required to discover AliasMode");
+  return posix.join(env.HOME, ".local", "share");
+}
+
+export function defaultRuntimeDescriptorPath(env = process.env, platform = process.platform) {
   if (env.ALIASMODE_RUNTIME_DESCRIPTOR) return env.ALIASMODE_RUNTIME_DESCRIPTOR;
+  if (platform === "darwin") {
+    if (!env.HOME) throw new Error("HOME is required to discover AliasMode");
+    return posix.join(env.HOME, "Library", "Application Support", "com.aliasmode.desktop", "agent-runtime.json");
+  }
+  if (platform === "linux") return posix.join(linuxDataHome(env), "com.aliasmode.desktop", "agent-runtime.json");
   if (!env.APPDATA) throw new Error("APPDATA is required to discover AliasMode");
   return join(env.APPDATA, "com.aliasmode.desktop", "agent-runtime.json");
-}
-
-export function windowsProcessIdentityCommand(pid, env = process.env) {
-  const executable = env.SYSTEMROOT
-    ? win32.join(env.SYSTEMROOT, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-    : "powershell.exe";
-  return {
-    executable,
-    args: [
-      "-NoLogo",
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `[System.Diagnostics.Process]::GetProcessById(${pid}).StartTime.ToFileTimeUtc()`,
-    ],
-  };
-}
-
-async function processStartIdentity(pid) {
-  if (process.platform === "win32") {
-    const command = windowsProcessIdentityCommand(pid);
-    const { stdout } = await execFileAsync(
-      command.executable,
-      command.args,
-      { windowsHide: true, timeout: 5_000, maxBuffer: 1024 },
-    );
-    const value = stdout.trim();
-    if (!/^\d+$/.test(value)) throw new Error("desktop process identity is invalid");
-    return value;
-  }
-  const stat = await readFile(`/proc/${pid}/stat`, "utf8");
-  const end = stat.lastIndexOf(")");
-  const value = end >= 0 ? stat.slice(end + 2).trim().split(/\s+/)[19] : undefined;
-  if (!value || !/^\d+$/.test(value)) throw new Error("desktop process identity is invalid");
-  return value;
 }
 
 function processExists(pid) {
@@ -92,9 +69,6 @@ function processExists(pid) {
 async function verifyHealth(descriptor) {
   if (!processExists(descriptor.desktopPid) || !processExists(descriptor.sidecarPid)) {
     throw new Error("AliasMode runtime processes are not active");
-  }
-  if (await processStartIdentity(descriptor.desktopPid) !== descriptor.desktopStartedAt) {
-    throw new Error("AliasMode desktop process identity changed");
   }
   const response = await fetch(`http://127.0.0.1:${descriptor.port}/ui/api/health`, {
     signal: AbortSignal.timeout(2_000),
@@ -262,6 +236,8 @@ async function connectAgent(descriptor) {
 
 function defaultDesktopExecutable(env = process.env) {
   if (env.ALIASMODE_DESKTOP_EXE) return env.ALIASMODE_DESKTOP_EXE;
+  if (process.platform === "darwin") return "/Applications/AliasMode.app/Contents/MacOS/aliasmode";
+  if (process.platform === "linux") return join(linuxDataHome(env), "aliasmode", "bin", "aliasmode");
   if (!env.LOCALAPPDATA) throw new Error("LOCALAPPDATA is required to start AliasMode");
   return join(env.LOCALAPPDATA, "AliasMode", "AliasMode.exe");
 }

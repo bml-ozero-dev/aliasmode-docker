@@ -25,6 +25,7 @@ docker/
 !docker/remote-template/
 !docker/remote-template/**
 **/*.test.ts
+**/*.test.tsx
 **/*.test.mjs
 **/*.test.py
 __snapshots__/

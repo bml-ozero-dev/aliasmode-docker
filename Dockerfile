@@ -60,9 +60,16 @@ RUN set -eux; \
     rm -rf "$tmp"
 
 WORKDIR /app
+RUN set -eux; \
+    version=0.39.1; \
+    binary="/app/runtime/agent-browser/$version/agent-browser-linux-x64"; \
+    install -d "$(dirname "$binary")"; \
+    curl -fSL --retry 3 --connect-timeout 20 "https://github.com/vercel-labs/agent-browser/releases/download/v$version/agent-browser-linux-x64" -o "$binary"; \
+    echo "6906d3a2a67b05809932a93d99e53d1132373f0a52a617b2d6032dbb954df6fc  $binary" | sha256sum -c -; \
+    chmod 755 "$binary"
 COPY package.json bun.lock bunfig.toml ./
 COPY patches/ ./patches/
-# beta.51 joined the Chromium hunk's last context line to the Firefox diff header.
+# The upstream Playwright patch still joins a Chromium context line to a Firefox diff header.
 RUN set -eux; \
     patch=patches/playwright-core@1.58.2.patch; \
     if [ -f "$patch" ]; then \
@@ -75,11 +82,19 @@ RUN install -d -m 700 /var/lib/account-browser-remote && install -d -m 1777 /tmp
 COPY *.ts *.tsx *.js *.mjs *.py *.json ./
 COPY agent/ ./agent/
 COPY contracts/ ./contracts/
+COPY firefox-data/ ./firefox-data/
 COPY inbox/ ./inbox/
 COPY packaging/ ./packaging/
 COPY remote-entry/ ./remote-entry/
 COPY scripts/ ./scripts/
 COPY web/ ./web/
+RUN set -eux; \
+    apt-get update -o APT::Update::Error-Mode=any; \
+    apt-get install -y --no-install-recommends unzip zstd libdbus-glib-1-2; \
+    rm -rf /var/lib/apt/lists/*; \
+    install -d /opt/aliasmode; \
+    bun -e 'import { installFirefox } from "./firefox-install.ts"; import { sha256File } from "./browser-install.ts"; const firefox = await installFirefox({ cwd: "/opt/aliasmode", writeEnv: false }); await Bun.write("/opt/aliasmode/runtime-pins.json", JSON.stringify({ firefox, chromeSha256: await sha256File("/opt/google/chrome/google-chrome") }));'
+ENV ACCOUNT_BROWSER_RUNTIME_PINS=/opt/aliasmode/runtime-pins.json
 COPY --chmod=755 docker-entrypoint.sh /app/docker-entrypoint.sh
 
 EXPOSE 14800 50420

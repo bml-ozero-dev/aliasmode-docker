@@ -32,7 +32,7 @@ class FakeSocket extends EventEmitter {
 class FakeChild extends EventEmitter {
   readonly stdin = new PassThrough();
   readonly stdout = new PassThrough();
-  readonly stderr = null;
+  readonly stderr = new PassThrough();
   input = "";
 
   constructor() {
@@ -61,12 +61,14 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 test("remote MCP tunnel owns one safely-closing child per Cloud session", async () => {
   const sockets: FakeSocket[] = [];
   const children: FakeChild[] = [];
+  const logs: string[] = [];
   const runtime = new McpTunnelRuntime({
     baseUrl: "https://cloud.example.test",
     accessToken: () => "access-token",
     deviceId: () => "device-id",
     deviceCredential: () => "device-credential",
     reconnectDelayMs: 1,
+    log: (message) => logs.push(message),
     connect: () => {
       const socket = new FakeSocket();
       sockets.push(socket);
@@ -94,6 +96,8 @@ test("remote MCP tunnel owns one safely-closing child per Cloud session", async 
     sessionId: "session-2",
   })));
   expect(children).toHaveLength(2);
+  children[0]!.stderr.write("AliasMode MCP could not reach AliasMode: reason\n");
+  await waitFor(() => logs.includes("remote MCP host: AliasMode MCP could not reach AliasMode: reason"));
 
   socket.emit("message", Buffer.from(JSON.stringify({
     protocol: MCP_TUNNEL_PROTOCOL,
@@ -181,5 +185,43 @@ test("disconnect pauses the tunnel until authentication refresh", async () => {
   expect(sockets).toHaveLength(1);
   runtime.refresh();
   await waitFor(() => sockets.length === 2);
+  await runtime.stop();
+});
+
+test("an authentication refresh keeps a live tunnel and its MCP sessions", async () => {
+  const sockets: FakeSocket[] = [];
+  const children: FakeChild[] = [];
+  const runtime = new McpTunnelRuntime({
+    baseUrl: "https://cloud.example.test",
+    accessToken: () => "access-token",
+    deviceId: () => "device-id",
+    deviceCredential: () => "device-credential",
+    reconnectDelayMs: 1,
+    connect: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket as any;
+    },
+    spawnChild: () => {
+      const child = new FakeChild();
+      children.push(child);
+      return child as any;
+    },
+  });
+  runtime.start();
+  await waitFor(() => sockets.length === 1);
+  sockets[0]!.open();
+  sockets[0]!.emit("message", Buffer.from(JSON.stringify({ protocol: MCP_TUNNEL_PROTOCOL, type: "open", sessionId: "s1" })));
+  await waitFor(() => children.length === 1);
+  let childClosed = false;
+  children[0]!.stdin.once("finish", () => { childClosed = true; });
+
+  runtime.refresh();
+  await Bun.sleep(20);
+
+  expect(sockets).toHaveLength(1);
+  expect(sockets[0]!.readyState).toBe(WebSocket.OPEN);
+  expect(childClosed).toBe(false);
+  children[0]!.finish();
   await runtime.stop();
 });

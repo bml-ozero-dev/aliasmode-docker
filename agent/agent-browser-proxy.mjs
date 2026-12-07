@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, writeFile, readFile, open, unlink } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
@@ -8,6 +9,9 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 export const AGENT_BROWSER_VERSION = "0.39.1";
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const NATIVE_BINARY = process.platform === "win32" && process.arch === "x64"
+  ? "agent-browser-win32-x64.exe"
+  : process.platform === "linux" && process.arch === "x64" ? "agent-browser-linux-x64" : undefined;
 // Reuse the pinned upstream MCP service, including its schemas and result handling.
 // Profile/session lifecycle stays owned by AliasMode, never by the upstream CLI.
 const EXCLUDED = /^(agent_browser_(close|connect|read|batch|chat|install|upgrade|doctor|profiles|session|device|inspect|get_cdp_url|tools_profiles|remove_init_script)$|agent_browser_(auth|state|session|skills|plugin|dashboard|stream|react|set)_)/;
@@ -43,11 +47,13 @@ function validateValues(value) {
 
 export class AgentBrowserToolProxy {
   constructor(options = {}) {
-    this.binary = join(APP_ROOT, "runtime", "agent-browser", AGENT_BROWSER_VERSION, "agent-browser-win32-x64.exe");
+    this.binary = NATIVE_BINARY && join(APP_ROOT, "runtime", "agent-browser", AGENT_BROWSER_VERSION, NATIVE_BINARY);
     this.dataRoot = options.dataRoot ?? join(
       process.env.ALIASMODE_RUNTIME_DESCRIPTOR ? dirname(process.env.ALIASMODE_RUNTIME_DESCRIPTOR)
         : resolve(APP_ROOT, "..", "..", "data", "account-browser"), "agent-browser");
-    this.runRoot = join(this.dataRoot, randomUUID());
+    const runId = randomUUID();
+    // Leave room for the session name within Linux's Unix socket path limit.
+    this.runRoot = join(this.dataRoot, process.platform === "linux" ? runId.slice(0, 18) : runId);
     this.configPath = join(this.runRoot, "config.json");
     this.connect = options.connect;
     this.tools = [];
@@ -57,6 +63,7 @@ export class AgentBrowserToolProxy {
 
   async initialize() {
     if (this.client) return;
+    if (!this.connect && (!this.binary || !existsSync(this.binary))) return;
     await mkdir(join(this.runRoot, "output"), { recursive: true });
     await writeFile(this.configPath, JSON.stringify({ pinTab: true, idleTimeout: "2m", restoreSave: "never", plugins: [] }));
     if (this.connect) this.client = await this.connect();
@@ -81,12 +88,20 @@ export class AgentBrowserToolProxy {
       try { await this.client.connect(this.transport); }
       catch (error) { await this.client.close().catch(() => {}); this.client = undefined; throw error; }
     }
-    let cursor;
-    do {
-      const page = await this.client.listTools(cursor ? { cursor } : {});
-      this.tools.push(...page.tools.filter(tool => !EXCLUDED.test(tool.name)).map(bindTool));
-      cursor = page.nextCursor;
-    } while (cursor);
+    const tools = [];
+    try {
+      let cursor;
+      do {
+        const page = await this.client.listTools(cursor ? { cursor } : {});
+        tools.push(...page.tools.filter(tool => !EXCLUDED.test(tool.name)).map(bindTool));
+        cursor = page.nextCursor;
+      } while (cursor);
+    } catch (error) {
+      await this.client.close().catch(() => {});
+      this.client = undefined;
+      throw error;
+    }
+    this.tools = tools;
   }
 
   listTools() { return this.tools; }

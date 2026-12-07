@@ -97,6 +97,21 @@ else
 fi
 chmod 600 "$PRIVATE_JSON"
 
+if [ -z "${DISPLAY:-}" ]; then
+  export DISPLAY=:99
+  Xvfb "$DISPLAY" -screen 0 1920x1080x24 -nolisten tcp > "$DATA_ROOT/logs/xvfb.log" 2>&1 &
+  XVFB_PID=$!
+  i=0
+  until xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; do
+    if [ "$i" -ge 20 ] || ! kill -0 "$XVFB_PID" 2>/dev/null; then
+      echo "Local browser display failed to start; see $DATA_ROOT/logs/xvfb.log" >&2
+      exit 1
+    fi
+    i=$((i + 1))
+    sleep 0.25
+  done
+fi
+
 cd "$APP_ROOT"
 "$BUN_BIN" "$APP_ROOT/local-service.ts" >> "$DATA_ROOT/logs/service-console.log" 2>> "$DATA_ROOT/logs/service-errors.log" &
 LOCAL_PID=$!
@@ -115,6 +130,10 @@ cleanup() {
   if kill -0 "$LOCAL_PID" 2>/dev/null; then
     kill -TERM "$LOCAL_PID" 2>/dev/null || true
     wait "$LOCAL_PID" 2>/dev/null || true
+  fi
+  if [ -n "${XVFB_PID:-}" ]; then
+    kill -TERM "$XVFB_PID" 2>/dev/null || true
+    wait "$XVFB_PID" 2>/dev/null || true
   fi
   exit 0
 }

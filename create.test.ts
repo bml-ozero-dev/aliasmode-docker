@@ -1,10 +1,11 @@
 import { test, expect } from "bun:test";
-import { buildNewProfile, generateId } from "./create.ts";
-import { deterministicSeed, deriveFingerprintFlags, hostPlatformOs, platformFromUA } from "./fingerprint.ts";
+import { buildNewProfile, defaultProfileEngine, defaultScreen, freshIdentity, generateId, hostScreenFloor } from "./create.ts";
+import { graphicsIdentity } from "./firefox-config.ts";
+import { deterministicSeed, deriveFingerprintFlags, generateProfileHardware, hostPlatformOs, platformFromUA } from "./fingerprint.ts";
 import { ProfileStore } from "./store.ts";
 
 test("buildNewProfile makes a unique id with a seed-derived fingerprint and no forced UA", () => {
-  const p = buildNewProfile({ name: "sophia", group: "va1" }, () => false);
+  const p = buildNewProfile({ engine: "chromium", name: "sophia", group: "va1" }, () => false);
   expect(p.id).toMatch(/^[a-z0-9]{8}$/);
   expect(p.name).toBe("sophia");
   expect(p.group).toBe("va1");
@@ -18,7 +19,7 @@ test("buildNewProfile makes a unique id with a seed-derived fingerprint and no f
 });
 
 test("new Chromium profiles keep their initial timezone across launches", () => {
-  const profile = buildNewProfile({}, () => false);
+  const profile = buildNewProfile({ engine: "chromium" }, () => false);
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   expect(profile.timezone).toBe(timezone);
   const flags = deriveFingerprintFlags(profile);
@@ -27,34 +28,64 @@ test("new Chromium profiles keep their initial timezone across launches", () => 
   expect(flags.some((flag) => flag.startsWith("--user-agent="))).toBe(false);
 });
 
+test("a new Firefox profile stores its own graphics card, matched to its system and not to the host", () => {
+  const windows = buildNewProfile({ engine: "firefox", platformOs: "windows" }, () => false);
+  const mac = buildNewProfile({ engine: "firefox", platformOs: "macos" }, () => false);
+
+  // Windows reports its cards through ANGLE and Direct3D; a Mac never does.
+  expect(String(windows.firefox!.config["webGl:vendor"])).toStartWith("Google Inc.");
+  expect(String(windows.firefox!.config["webGl:renderer"])).toContain("Direct3D11");
+  expect(String(mac.firefox!.config["webGl:renderer"])).not.toContain("Direct3D");
+  // The stored identity has the limits that belong to the card, not only its name.
+  for (const key of ["webGl:parameters", "webGl2:parameters", "webGl:supportedExtensions", "webGl:shaderPrecisionFormats"]) {
+    expect(windows.firefox!.config[key]).toBeDefined();
+  }
+  expect(windows.firefox!.config).not.toHaveProperty("webGl2Enabled");
+  expect(String(windows.firefox!.config["webGl:renderer"])).not.toMatch(/SwiftShader|Basic Render/);
+  // The choice comes from the profile seed, so it is stable for that profile.
+  expect(graphicsIdentity("windows", windows.fingerprintSeed)["webGl:renderer"]).toBe(windows.firefox!.config["webGl:renderer"]);
+  expect(buildNewProfile({ engine: "chromium" }, () => false).firefox).toBeUndefined();
+});
+
 test("buildNewProfile generates and fixes a selected Windows identity for Firefox", () => {
   const p = buildNewProfile({ engine: "firefox", platformOs: "windows", screen: "1440x900" }, () => false);
 
   expect(p.engine).toBe("firefox");
   expect(p.firefox!.version).toBe(1);
-  expect(p.firefox!.runtimeVersion).toBe("152.0.4-beta.30");
+  expect(p.firefox!.runtimeVersion).toBe("159.0-beta.43");
   expect(p.firefox!.config["navigator.platform"]).toBe("Win32");
-  expect(p.firefox!.config["navigator.userAgent"]).toContain("Firefox/152.0");
-  expect(p.firefox!.config["window.outerWidth"]).toBe(1440);
-  expect(p.firefox!.config["window.outerHeight"]).toBe(900);
-  const configScreenWidth = p.firefox!.config["screen.width"];
-  const configScreenHeight = p.firefox!.config["screen.height"];
+  expect(p.firefox!.config["navigator.userAgent"]).toContain("Firefox/159.0");
+  const config = p.firefox!.config as Record<string, number>;
+  expect([config["screen.width"], config["screen.height"]]).toEqual([1440, 900]);
+  expect([p.screenWidth, p.screenHeight]).toEqual([1440, 900]);
+  expect(config["window.outerWidth"]).toBeLessThanOrEqual(Math.min(1024, config["screen.availWidth"]!));
+  expect(config["window.outerHeight"]).toBeLessThanOrEqual(Math.min(810, config["screen.availHeight"]!));
   const configTimezone = p.firefox!.config.timezone;
-  expect(configScreenWidth).toBeNumber();
-  expect(configScreenHeight).toBeNumber();
-  expect([p.screenWidth, p.screenHeight]).toEqual([
-    configScreenWidth as number,
-    configScreenHeight as number,
-  ]);
   expect(p.timezone).toBe(configTimezone as string);
   expect(p.timezone).toBeString();
   expect(p.timezone).not.toBe("");
-  expect(p.ua).toContain("Firefox/152.0");
+  expect(p.ua).toContain("Firefox/159.0");
   expect(p.platformOs).toBe("windows");
 });
 
 test("buildNewProfile rejects an unknown browser engine", () => {
   expect(() => buildNewProfile({ engine: "webkit" as any }, () => false)).toThrow("unsupported profile engine");
+});
+
+test("new profiles default to AliasMode Chromium on Windows and AliasMode Firefox on macOS and Linux", () => {
+  expect(defaultProfileEngine("win32")).toBe("chromium");
+  expect(defaultProfileEngine("darwin")).toBe("firefox");
+  expect(defaultProfileEngine("linux")).toBe("firefox");
+  expect(buildNewProfile({}, () => false).engine).toBe(defaultProfileEngine());
+
+  // A named runtime implies Chromium. An explicit CloakBrowser request makes a CloakBrowser profile on any computer.
+  expect(buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false)).toMatchObject({ engine: "chromium", chromiumRuntime: "aliasmode" });
+  const cloak = buildNewProfile({ chromiumRuntime: "cloakbrowser" }, () => false);
+  expect(cloak.engine).toBe("chromium");
+  expect(cloak.chromiumRuntime).toBeUndefined();
+  expect(cloak.hardware).toBeDefined();
+  expect(() => buildNewProfile({ engine: "firefox", chromiumRuntime: "cloakbrowser" }, () => false))
+    .toThrow("only Chromium profiles can choose a Chromium runtime");
 });
 
 
@@ -97,6 +128,66 @@ test("buildNewProfile honors an explicit screen, else picks a realistic one", ()
   const auto = buildNewProfile({}, () => false);
   expect(auto.screenWidth).toBeGreaterThanOrEqual(1000);
   expect(auto.screenHeight).toBeGreaterThanOrEqual(700);
+});
+
+test("a new profile's screen is never smaller than this computer's display", () => {
+  const env = { ALIASMODE_HOST_SCREEN: "1920x1080", ALIASMODE_HOST_SCALE: "1.25" };
+  // Pages measure the display in CSS pixels; Chromium 155 on Windows also divides the stored screen by the scale.
+  expect(hostScreenFloor("chromium", "aliasmode", env, "win32")).toEqual({ width: 1920, height: 1080 });
+  expect(hostScreenFloor("chromium", "aliasmode", env, "darwin")).toEqual({ width: 1536, height: 864 });
+  expect(hostScreenFloor("chromium", undefined, env, "win32")).toEqual({ width: 1536, height: 864 });
+  expect(hostScreenFloor("firefox", undefined, env, "win32")).toEqual({ width: 1536, height: 864 });
+  expect(hostScreenFloor("firefox", undefined, {}, "win32")).toBeNull();
+
+  expect([0, 0.99].map((r) => defaultScreen({ width: 1920, height: 1080 }, () => r)))
+    .toEqual([{ width: 1920, height: 1080 }, { width: 2560, height: 1440 }]);
+  // No listed resolution is as large as a 4K display at 100%, so the display itself is the screen.
+  expect(defaultScreen({ width: 3840, height: 2160 })).toEqual({ width: 3840, height: 2160 });
+  // Without a known display any listed resolution can be picked.
+  expect(defaultScreen(null, () => 0.5)).toEqual({ width: 1440, height: 900 });
+
+  const saved = { screen: process.env.ALIASMODE_HOST_SCREEN, scale: process.env.ALIASMODE_HOST_SCALE };
+  Object.assign(process.env, env);
+  try {
+    for (let i = 0; i < 20; i++) {
+      const profile = buildNewProfile({}, () => false);
+      expect(profile.screenWidth >= 1536 && profile.screenHeight >= 864).toBe(true);
+    }
+    expect(buildNewProfile({ screen: "1366x768" }, () => false).screenWidth).toBe(1366);
+  } finally {
+    for (const [key, value] of [["ALIASMODE_HOST_SCREEN", saved.screen], ["ALIASMODE_HOST_SCALE", saved.scale]] as const) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("a new Firefox profile's screen is this computer's display as Firefox pages measure it", () => {
+  const saved = { screen: process.env.ALIASMODE_HOST_SCREEN, scale: process.env.ALIASMODE_HOST_SCALE };
+  try {
+    for (const [screen, scale, expected] of [
+      ["1366x768", "1", [1366, 768]], ["1920x1080", "1.25", [1536, 864]], ["2880x1800", "2", [1440, 900]],
+    ] as const) {
+      Object.assign(process.env, { ALIASMODE_HOST_SCREEN: screen, ALIASMODE_HOST_SCALE: scale });
+      const profile = buildNewProfile({ engine: "firefox" }, () => false);
+      expect([profile.screenWidth, profile.screenHeight]).toEqual([...expected]);
+      expect([profile.firefox!.config["screen.width"], profile.firefox!.config["screen.height"]]).toEqual([...expected]);
+      // Its window fits the display's usable area.
+      expect(profile.firefox!.config["window.outerHeight"]).toBeLessThanOrEqual(profile.firefox!.config["screen.availHeight"] as number);
+      // An explicit screen is kept.
+      expect(buildNewProfile({ engine: "firefox", screen: "2560x1440" }, () => false).screenWidth).toBe(2560);
+    }
+    // Without a known display a listed resolution is picked.
+    delete process.env.ALIASMODE_HOST_SCREEN;
+    const unknown = buildNewProfile({ engine: "firefox" }, () => false);
+    expect([[1920, 1080], [1536, 864], [1366, 768], [1440, 900], [1600, 900], [2560, 1440]])
+      .toContainEqual([unknown.screenWidth, unknown.screenHeight]);
+  } finally {
+    for (const [key, value] of [["ALIASMODE_HOST_SCREEN", saved.screen], ["ALIASMODE_HOST_SCALE", saved.scale]] as const) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });
 
 test("buildNewProfile rejects a malformed or impossible explicit screen", () => {
@@ -181,10 +272,67 @@ test.each(["chromium", "firefox"] as const)("new %s profiles preserve every expl
       store.upsertProfile(profile);
       const saved = store.getProfile(profile.id)!;
       expect(saved.platformOs).toBe(platformOs);
+      expect(saved.locale).toBe(profile.locale);
       expect(saved.firefox).toEqual(profile.firefox);
       expect(saved.fingerprintSeed).toBe(profile.fingerprintSeed);
     }
   } finally {
     store.close();
   }
+});
+
+test("a new identity gets an unused random seed and new hardware on the same system, engine and runtime", () => {
+  const cases = [
+    buildNewProfile({ engine: "chromium", chromiumRuntime: "cloakbrowser", platformOs: "macos" }, () => false),
+    buildNewProfile({ engine: "chromium", chromiumRuntime: "aliasmode", platformOs: "linux" }, () => false),
+    buildNewProfile({ engine: "firefox", platformOs: "macos", screen: "1440x900" }, () => false),
+  ];
+  for (const old of cases) {
+    const profile = {
+      ...old, name: "kept", group: "va1", username: "user", password: "pass", tags: ["a"], extensions: ["ext"], customNo: "7",
+      proxy: { type: "http" as const, host: "proxy.example", port: "8080", user: "u", pass: "p" }, timezone: "Asia/Tokyo",
+      cookies: [{ name: "auth", value: "v", domain: ".x.com", path: "/" }], seeded: true,
+      displayScale: 1.25, fpObserved: { ua: "old" }, fpExpected: { ua: "old" }, fpVerdict: { status: "match" } as any,
+      ...(old.chromiumRuntime ? { hardware: { cores: 12 } } : {}),
+    };
+    const otherSeeds = new Set([profile.fingerprintSeed, 1, 2, 3]);
+    const next = freshIdentity(profile, (seed) => otherSeeds.has(seed));
+    expect(otherSeeds.has(next.fingerprintSeed)).toBe(false);
+    expect(next).toMatchObject({
+      id: profile.id, engine: profile.engine, name: "kept", group: "va1", username: "user", password: "pass",
+      tags: ["a"], extensions: ["ext"], customNo: "7", proxy: profile.proxy, timezone: "Asia/Tokyo",
+      platformOs: profile.platformOs, cookies: [], seeded: false,
+    });
+    expect(next.chromiumRuntime).toBe(profile.chromiumRuntime);
+    for (const key of ["displayScale", "fpObserved", "fpExpected", "fpVerdict"]) expect(next).not.toHaveProperty(key);
+    if (profile.engine === "firefox") {
+      // The Firefox identity stays one system: its agent, platform and screen match the profile.
+      expect(next.firefox!.config).not.toEqual(profile.firefox!.config);
+      expect(next.ua).toBe(next.firefox!.config["navigator.userAgent"] as string);
+      expect(platformFromUA(next.ua)).toBe("macos");
+      expect(next.firefox!.config["navigator.platform"]).toBe("MacIntel");
+      expect([next.firefox!.config["screen.width"], next.firefox!.config["screen.height"]]).toEqual([next.screenWidth, next.screenHeight]);
+      expect(next.firefox!.config.timezone).toBe("Asia/Tokyo");
+      expect(graphicsIdentity("macos", next.fingerprintSeed)["webGl:renderer"]).toBe(next.firefox!.config["webGl:renderer"]);
+    } else {
+      expect(deriveFingerprintFlags(next)).toContain(`--fingerprint=${next.fingerprintSeed}`);
+      expect(deriveFingerprintFlags(next)).toContain(`--fingerprint-platform=${profile.platformOs}`);
+    }
+    // CloakBrowser keeps stored hardware, drawn from the new seed; Chromium 155 pins it at the next open.
+    if (profile.chromiumRuntime) expect(next.hardware).toBeUndefined();
+    else if (profile.engine === "chromium") expect(next.hardware).toEqual(generateProfileHardware(next.fingerprintSeed));
+  }
+  // Two new identities of one profile differ.
+  expect(freshIdentity(cases[0]!).fingerprintSeed).not.toBe(freshIdentity(cases[0]!).fingerprintSeed);
+});
+
+test("a new identity keeps a Firefox profile's own language and timezone, never this computer's", () => {
+  const old = buildNewProfile({ engine: "firefox", platformOs: "windows" }, () => false);
+  // A Cloud copy from an older client: no saved locale and no timezone, only its Firefox config.
+  const { locale: _locale, ...rest } = old;
+  const config = { ...old.firefox!.config, "locale:all": "de-DE, de", "navigator.language": "de-DE", "locale:language": "de", "locale:region": "DE", timezone: "Europe/Berlin" };
+  const next = freshIdentity({ ...rest, timezone: "", firefox: { ...old.firefox!, config } });
+  expect(next.locale).toBe("de-DE");
+  expect(next.firefox!.config["navigator.language"]).toBe("de-DE");
+  expect(next.firefox!.config.timezone).toBe("Europe/Berlin");
 });

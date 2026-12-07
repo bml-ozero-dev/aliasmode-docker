@@ -1,9 +1,11 @@
-import { watch } from "node:fs";
+import { mkdirSync, watch } from "node:fs";
+import { basename } from "node:path";
 import { CloudApiError, type CloudClient } from "./cloud-client.ts";
 import type {
   CloudProfileSummary,
   ImportProfilesResponse,
   OpenProfileResponse,
+  PortableSessionV1,
 } from "./contracts/cloud-v1.ts";
 import {
   CloudDiagnostics,
@@ -12,6 +14,7 @@ import {
 } from "./cloud-diagnostics.ts";
 import {
   BrowserLaunchError,
+  launchIdentityChanged,
   platformHomeUrl,
   splitLaunchUrls,
   type BrowserOpenOptions,
@@ -27,15 +30,17 @@ import {
 } from "./pending-sync.ts";
 import { PlaywrightWorkerError } from "./playwright-runtime.ts";
 import { decodePortableProfile, encodePortableProfile } from "./portable-profile.ts";
+import { completeProfileFingerprint } from "./firefox-config.ts";
 import { proxyHostPort } from "./proxy.ts";
 import {
   bundleHasRestorableLogin,
   bundleTabUrls,
-  bundleTelegramClient,
-  canonicalUserPageUrl,
+  telegramHomeClient,
+  keepUncapturedOrigins,
   parseCapturedSessionBundle,
   sessionBundleSignature,
   sessionCaptureSeed,
+  sessionLoginSignature,
   type SessionCaptureSeed,
   SessionRestoreError,
 } from "./session.ts";
@@ -54,6 +59,8 @@ export interface CloudBrowserOpenResult {
 export interface CloudBrowserClosedResult {
   closed: true;
   sync: "complete" | "pending" | "conflict";
+  /** The final capture failed: Cloud got the last checkpoint, and this device keeps the newer session. */
+  captureFailed?: true;
 }
 
 export type CloudBrowserCloseResult =
@@ -95,6 +102,11 @@ export interface CloudBrowserProfile {
   version: number;
   /** Present while a refused session for this profile is recoverable here. */
   parkedSession?: CloudParkedSession;
+  /** Since when Cloud holds an older copy: live checkpoint uploads keep failing, or the profile
+      closed without its final capture. */
+  cloudUnsavedSince?: number;
+  /** The open browser runs with an older proxy or fingerprint than the saved one. */
+  restartPending?: boolean;
 }
 
 export interface CloudBrowserLifecycle {
@@ -106,6 +118,12 @@ export interface CloudBrowserLifecycle {
   /** A live edit changed the cached profile of an open session — make the next
       checkpoint re-encode it and happen promptly. Optional for partial fakes. */
   noteProfileEdited?(profileId: string): void;
+  /** False while this device still owes Cloud a newer session of the profile, so its Cloud session must not change. */
+  sessionSettled?(profileId: string): boolean;
+  /** Why a new identity must wait: this device still uploads a session of the profile. Saved sessions Cloud refused do not count. */
+  newIdentityBlocked?(profileId: string): string | undefined;
+  /** Forget this device's saved and unsaved sessions of the profile, which a new identity replaced. */
+  discardSessions?(profileId: string): void;
   create(profile: Profile): Promise<{ id: string }>;
   importProfiles(destination: string, profiles: ProfileExport[]): Promise<ImportProfilesResponse>;
   open(profileId: string, launchArgs?: string[], options?: BrowserOpenOptions): Promise<CloudBrowserOpenResult>;
@@ -124,32 +142,36 @@ export interface CloudBrowserLifecycle {
 type CloudBrowserClient = Pick<
   CloudClient,
   "listProfiles" | "getProfile" | "createProfile" | "importProfiles" | "openProfile" | "heartbeat" | "closeOpen" | "abandon"
->;
+> & Partial<Pick<CloudClient, "checkpointOpen">>;
 
 type CloudBrowserLauncher = Pick<
   Launcher,
   "start" | "stop" | "active" | "hasPageTargets" | "verifyRunningIdentity" | "reconcileOrphan" |
-  "pageTargetFingerprint" | "browserStorageWatchPaths" | "failedStartGeneration" |
-  "matchesCloudSession" | "recordCloudSession"
->;
+  "browserStorageWatchPaths" | "failedStartGeneration" |
+  "matchesCloudSession" | "recordCloudSession" | "navigate" |
+  "resetUserData" | "newIdentityApplied" | "recordNewIdentity"
+> & Partial<Pick<Launcher, "closedFirefoxTabs" | "prefetchFirefoxFontPacks" | "nativeSessionReadable">>;
 
 export interface CloudBrowserOptions {
   cloud: CloudBrowserClient;
-  launcher: CloudBrowserLauncher;
+  launcher: CloudBrowserLauncher & Partial<Pick<Launcher, "prefetchBrowserRuntimes" | "prefetchProxyExit">>;
   store: ProfileStore;
   queue: () => PendingSyncQueue | undefined;
   accountId: () => string | undefined;
   deviceId: () => string | undefined;
-  readSession: (endpoint: string, captureSeed: SessionCaptureSeed) => Promise<string>;
+  readSession: (endpoint: string, captureSeed: SessionCaptureSeed, options?: { background?: boolean }) => Promise<string>;
   /** Restore the bundle and open startup pages over ONE CDP attach, then detach. */
   applySession: (endpoint: string, bundle: string, urls: readonly string[]) => Promise<void>;
   heartbeatMs?: number;
-  /** Target/storage dirty polling interval; disabled by default, and 0 keeps it disabled. */
-  dirtyMonitorMs?: number;
+  /** Checkpoint the open tabs soon after browser storage changes on disk. On by default. */
+  storageCheckpoints?: boolean;
   checkpointDebounceMs?: number;
   checkpointMinIntervalMs?: number;
+  /** How often a changed checkpoint of an open profile is saved to Cloud. */
+  cloudCheckpointIntervalMs?: number;
+  /** After a login, logout or account switch, save to Cloud once this long after the last save. */
+  cloudCheckpointSoonMs?: number;
   watchPath?: (path: string, onDirty: () => void) => { close(): void };
-  observeTargets?: (endpoint: string, onTarget: (origin: string | null) => void) => { close(): void };
   setIntervalFn?: (fn: () => void, ms: number) => unknown;
   clearIntervalFn?: (handle: unknown) => void;
   log?: (message: string) => void;
@@ -162,8 +184,22 @@ const PROXY_BACKFILL_BATCH = 8;
 const PROXY_BACKFILL_RETRY_MS = 300_000;
 /** Parallel closes during a release, matching the dashboard lifecycle limit. */
 const RELEASE_CLOSE_LIMIT = 4;
-const DEFAULT_CHECKPOINT_DEBOUNCE_MS = 1_200;
-const DEFAULT_CHECKPOINT_MIN_INTERVAL_MS = 3_000;
+const DEFAULT_CHECKPOINT_DEBOUNCE_MS = 2_000;
+const DEFAULT_CHECKPOINT_MIN_INTERVAL_MS = 20_000;
+const DEFAULT_CLOUD_CHECKPOINT_INTERVAL_MS = 180_000;
+const DEFAULT_CLOUD_CHECKPOINT_SOON_MS = 30_000;
+/** Failed checkpoint uploads in a row before the dashboard says the profile is not saved to Cloud yet. */
+const CLOUD_UPLOAD_FAILURES_SHOWN = 2;
+/** How often a running Cloud browser is checked for a closed last window. */
+// Local /json/list probe for a user-closed window; three empty reads (~6 s) end the open.
+const WINDOW_CHECK_MS = 2_000;
+/** Checks in a row without a page before the last window counts as closed. */
+const WINDOW_CLOSED_CHECKS = 3;
+const RETRYABLE_RENEWAL_STATUSES = new Set([401, 408, 429]);
+/** A failed heartbeat is tried again this soon, so one lost beat does not lapse the 120 s Cloud lease. */
+const HEARTBEAT_RETRY_MS = 15_000;
+// Storage watchers capture every change, so the heartbeat runs a full capture only every Nth beat.
+const HEARTBEAT_FULL_CAPTURE_EVERY = 10;
 const CLOUD_PROFILE_OPEN_ERROR =
   "This Cloud profile is open in another session. Close it there, or try again shortly if that browser already closed.";
 const TERMINAL_CONFLICT_WARNING =
@@ -171,6 +207,22 @@ const TERMINAL_CONFLICT_WARNING =
   "Cloud rejected it; that session remains encrypted on this device.";
 const RESAVE_PENDING_ERROR =
   "This profile's last session from this device is still being saved to Cloud. Try again shortly.";
+const CAPTURE_KEPT_OPEN_ERROR =
+  "Could not save this profile's session, so its browser stays open. Try closing it again.";
+
+/**
+ * Watch one browser storage folder. In Chromium's Network folder only the cookie database holds
+ * logins: Chromium rewrites its own network state there (Network Persistent State, Reporting and
+ * NEL, TransportSecurity) every 20 to 60 s on an idle profile, which would checkpoint as often.
+ */
+export function watchBrowserStorage(path: string, dirty: () => void): { close(): void } {
+  // A new profile creates these folders at its first write; watching must not miss that write.
+  mkdirSync(path, { recursive: true });
+  const cookiesOnly = basename(path) === "Network";
+  return watch(path, { recursive: true }, (_event, file) => {
+    if (!cookiesOnly || !file || basename(String(file)).startsWith("Cookies")) dirty();
+  });
+}
 
 /** A conflict Cloud will never accept, unlike a close that only lost its lease. */
 function isTerminalConflict(capture: PendingClose): boolean {
@@ -180,6 +232,7 @@ function isTerminalConflict(capture: PendingClose): boolean {
 interface CloudCheckpointState {
   registrationId: string;
   signature: string;
+  tabs: string[];
   origins: Set<string>;
   telegramClient?: "a" | "k";
 }
@@ -188,15 +241,29 @@ interface CloudDirtyMonitor {
   registrationId: string;
   debugPort: number;
   startedAt: number;
-  pollTimer?: unknown;
   debounceTimer?: ReturnType<typeof setTimeout>;
   watchers: Array<{ close(): void }>;
   watcherGeneration: number;
-  targetObserver?: { close(): void };
-  targetFingerprint?: string;
   dirty: boolean;
   captureInFlight: boolean;
   lastCaptureAt: number;
+  heartbeats: number;
+}
+
+/** Live checkpoint uploads of one open registration. */
+interface CloudUploadState {
+  registrationId: string;
+  /** The local checkpoint changed since Cloud last saved it. */
+  dirty: boolean;
+  /** A login changed since Cloud last saved this session: upload early. */
+  soon: boolean;
+  /** `sessionLoginSignature` of the session Cloud last saved. */
+  loginSignature: string;
+  lastAttemptAt: number;
+  failures: number;
+  failingSince?: number;
+  /** The service has no checkpoint endpoint: Cloud gets this session at close, as before. */
+  unsupported: boolean;
 }
 
 interface CloudLeaseResult {
@@ -204,6 +271,8 @@ interface CloudLeaseResult {
   registrationId: string;
   outcome: "ok" | "transient" | "terminal";
   errorCode?: string;
+  /** On a version conflict: the newest version this registration saved, as Cloud reports it. */
+  currentVersion?: number;
 }
 
 interface CloudLeaseInFlight {
@@ -223,66 +292,6 @@ const TERMINAL_HEARTBEAT_ERRORS = new Set([
   "profile_not_found",
   "profile_trashed",
 ]);
-
-function canonicalTargetOrigin(raw: string): string | null {
-  const canonical = canonicalUserPageUrl(raw);
-  return canonical ? new URL(canonical).origin : null;
-}
-
-function targetFingerprintOrigins(fingerprint: string): string[] {
-  try {
-    const targets = JSON.parse(fingerprint);
-    if (!Array.isArray(targets)) return [];
-    return [...new Set(targets.flatMap((target) => {
-      const origin = typeof target?.url === "string" ? canonicalTargetOrigin(target.url) : null;
-      return origin ? [origin] : [];
-    }))];
-  } catch {
-    return [];
-  }
-}
-
-export function observeBrowserTargets(
-  endpoint: string,
-  onTarget: (origin: string | null) => void,
-): { close(): void } {
-  const socket = new WebSocket(endpoint);
-  const pageTargets = new Set<string>();
-  const onOpen = () => {
-    try {
-      socket.send(JSON.stringify({ id: 1, method: "Target.setDiscoverTargets", params: { discover: true } }));
-    } catch {}
-  };
-  const onMessage = (event: MessageEvent) => {
-    if (typeof event.data !== "string") return;
-    try {
-      const message = JSON.parse(event.data);
-      if (message?.method === "Target.targetDestroyed") {
-        const targetId = message?.params?.targetId;
-        if (typeof targetId === "string" && pageTargets.delete(targetId)) onTarget(null);
-        return;
-      }
-      if (message?.method !== "Target.targetCreated" && message?.method !== "Target.targetInfoChanged") return;
-      const info = message?.params?.targetInfo;
-      const targetId = info?.targetId;
-      if (info?.type !== "page") {
-        if (typeof targetId === "string" && pageTargets.delete(targetId)) onTarget(null);
-        return;
-      }
-      if (typeof targetId === "string") pageTargets.add(targetId);
-      onTarget(typeof info.url === "string" ? canonicalTargetOrigin(info.url) : null);
-    } catch {}
-  };
-  socket.addEventListener("open", onOpen);
-  socket.addEventListener("message", onMessage);
-  return {
-    close() {
-      socket.removeEventListener("open", onOpen);
-      socket.removeEventListener("message", onMessage);
-      try { socket.close(); } catch {}
-    },
-  };
-}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -313,6 +322,10 @@ function newestParkedSessions(summaries: PendingCloseSummary[]): Map<string, Pen
   return parked;
 }
 
+function isWorkerBusy(error: unknown): boolean {
+  return error instanceof PlaywrightWorkerError && error.code === "busy";
+}
+
 function errorCode(error: unknown): string {
   if (error instanceof CloudApiError) return error.code;
   if (error instanceof SessionRestoreError) return error.outcome;
@@ -321,11 +334,17 @@ function errorCode(error: unknown): string {
   return "transport_error";
 }
 
+function withoutNewIdentity(session: PortableSessionV1): PortableSessionV1 {
+  const { newIdentity: _newIdentity, ...rest } = session;
+  return rest;
+}
+
 export type CloudOpenStage =
   | "pending_sync"
   | "cloud_registration"
   | "lifecycle_opening"
   | "payload_restore"
+  | "new_identity"
   | "browser_launch"
   | "lifecycle_restoring"
   | "session_restore"
@@ -370,11 +389,19 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
   private readonly opening = new Map<string, Promise<CloudBrowserOpenResult>>();
   private readonly startupLeases = new Map<string, { registrationId: string; error?: CloudApiError }>();
   private readonly closing = new Map<string, Promise<CloudBrowserCloseResult>>();
-  private readonly timers = new Map<string, unknown>();
+  /** Per profile: the heartbeat and window-check intervals. */
+  private readonly timers = new Map<string, unknown[]>();
+  private readonly heartbeatRetries = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Pending close id -> its profile and registration, with the row state it was read at. */
+  private readonly pendingRegistrations = new Map<string, { key: string; profileId: string; registrationId: string }>();
+  private readonly windowChecks = new Set<string>();
   private readonly heartbeatInFlight = new Map<string, CloudLeaseInFlight>();
   private readonly maintenanceInFlight = new Map<string, CloudMaintenanceInFlight>();
   private readonly checkpointSignatures = new Map<string, CloudCheckpointState>();
   private readonly dirtyMonitors = new Map<string, CloudDirtyMonitor>();
+  private readonly uploads = new Map<string, CloudUploadState>();
+  /** Per profile: since when it is closed without its final capture, until a later capture is in Cloud. */
+  private readonly closedUnsaved = new Map<string, number>();
   private readonly missingPageObservations = new Map<string, {
     registrationId: string;
     count: number;
@@ -382,9 +409,11 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
   private pendingRetryTimer: unknown;
   private pendingRetryInFlight: Promise<void> | null = null;
   private readonly heartbeatMs: number;
-  private readonly dirtyMonitorMs: number;
+  private readonly storageCheckpoints: boolean;
   private readonly checkpointDebounceMs: number;
   private readonly checkpointMinIntervalMs: number;
+  private readonly cloudCheckpointIntervalMs: number;
+  private readonly cloudCheckpointSoonMs: number;
   private readonly log: (message: string) => void;
   private readonly diagnosticEvents = new CloudDiagnostics();
   private shuttingDown = false;
@@ -394,12 +423,15 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
   /** Last backfill attempt per profile, so a failing fetch is not retried every poll. */
   private readonly proxyCacheAttempts = new Map<string, number>();
   private proxyBackfillTask: Promise<void> | null = null;
+  private rosterReconcile: Promise<void> | null = null;
 
   constructor(private readonly options: CloudBrowserOptions) {
     this.heartbeatMs = Math.max(0, options.heartbeatMs ?? 60_000);
-    this.dirtyMonitorMs = Math.max(0, options.dirtyMonitorMs ?? 0);
+    this.storageCheckpoints = options.storageCheckpoints ?? true;
     this.checkpointDebounceMs = Math.max(0, options.checkpointDebounceMs ?? DEFAULT_CHECKPOINT_DEBOUNCE_MS);
     this.checkpointMinIntervalMs = Math.max(0, options.checkpointMinIntervalMs ?? DEFAULT_CHECKPOINT_MIN_INTERVAL_MS);
+    this.cloudCheckpointIntervalMs = Math.max(0, options.cloudCheckpointIntervalMs ?? DEFAULT_CLOUD_CHECKPOINT_INTERVAL_MS);
+    this.cloudCheckpointSoonMs = Math.max(0, options.cloudCheckpointSoonMs ?? DEFAULT_CLOUD_CHECKPOINT_SOON_MS);
     this.log = options.log ?? (() => {});
   }
 
@@ -425,6 +457,40 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     });
   }
 
+  newIdentityBlocked(profileId: string): string | undefined {
+    let context: { queue: PendingSyncQueue; accountId: string };
+    try {
+      context = this.requireContext(false);
+    } catch (error) {
+      return errorMessage(error);
+    }
+    // An open profile's own checkpoints are not ready yet; its close saves them first.
+    const open = !!this.options.store.getLaunch(profileId);
+    const uploading = context.queue.list(context.accountId).some((pending) => pending.profileId === profileId &&
+      (pending.status === "conflict" ? isResavableConflict(pending) : pending.readyToSubmit || !open));
+    return uploading ? "This device is still saving this profile to Cloud. Try again in a moment." : undefined;
+  }
+
+  discardSessions(profileId: string): void {
+    this.closedUnsaved.delete(profileId);
+    const { queue, accountId } = this.requireContext(false);
+    for (const pending of queue.list(accountId)) {
+      if (pending.profileId === profileId && pending.status === "conflict" && !isResavableConflict(pending)) {
+        queue.remove(pending.id, accountId);
+      }
+    }
+  }
+
+  sessionSettled(profileId: string): boolean {
+    if (this.closedUnsaved.has(profileId)) return false;
+    try {
+      const { queue, accountId } = this.requireContext(false);
+      return !queue.getOpen(profileId, accountId) && !queue.list(accountId).some((pending) => pending.profileId === profileId);
+    } catch {
+      return false;
+    }
+  }
+
   private hasLiveEditGeneration(profileId: string): boolean {
     let context: { queue: PendingSyncQueue; accountId: string };
     try {
@@ -442,35 +508,70 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
 
   async listRoster(): Promise<{ profiles: CloudBrowserProfile[]; healthSources: [] }> {
     const { queue, accountId } = this.requireContext(false);
-    await this.reconcileClosedBrowsers(queue, accountId);
-    const response = await this.options.cloud.listProfiles();
-    this.backfillProxyCache(response.profiles);
+    // Finishing a closed browser uploads its session and waits behind any open
+    // or close of that profile; on a slow link that takes minutes. Run it beside
+    // the roster fetch so the list never waits for it. Local probes usually
+    // finish before the fetch returns, so running state stays current.
+    if (!this.rosterReconcile) {
+      this.rosterReconcile = this.reconcileClosedBrowsers(queue, accountId)
+        .catch((error) => this.log(`Cloud roster reconciliation failed (${safeErrorType(error)})`))
+        .finally(() => { this.rosterReconcile = null; });
+    }
     const localRegistrations = new Map<string, Set<string>>();
     const rememberRegistration = (profileId: string, registrationId: string) => {
       const registrations = localRegistrations.get(profileId) ?? new Set<string>();
       registrations.add(registrationId);
       localRegistrations.set(profileId, registrations);
     };
-    for (const open of queue.listOpens(accountId)) {
-      rememberRegistration(open.profileId, open.registrationId);
-    }
-    const summaries = queue.list(accountId);
-    for (const summary of summaries) {
-      try {
-        const pending = queue.get(summary.id, accountId);
-        if (pending) rememberRegistration(pending.profileId, pending.registrationId);
-      } catch {
-        // An unreadable registration cannot prove local ownership or hide a Cloud lock.
+    // A registration that finishes during the fetch can still be in the Cloud reply.
+    const rememberLocal = () => {
+      for (const open of queue.listOpens(accountId)) rememberRegistration(open.profileId, open.registrationId);
+      const listed = new Set<string>();
+      for (const summary of queue.list(accountId)) {
+        listed.add(summary.id);
+        // Reading a pending close decrypts it; a roster poll reuses what an earlier poll read.
+        const key = `${summary.updatedAt}:${summary.expectedVersion}`;
+        let known = this.pendingRegistrations.get(summary.id);
+        if (known?.key !== key) {
+          known = undefined;
+          this.pendingRegistrations.delete(summary.id);
+          try {
+            const pending = queue.get(summary.id, accountId);
+            if (pending) {
+              known = { key, profileId: pending.profileId, registrationId: pending.registrationId };
+              this.pendingRegistrations.set(summary.id, known);
+            }
+          } catch {
+            // An unreadable registration cannot prove local ownership or hide a Cloud lock.
+          }
+        }
+        if (known) rememberRegistration(known.profileId, known.registrationId);
       }
-    }
-    const parkedSessions = newestParkedSessions(summaries);
+      for (const id of this.pendingRegistrations.keys()) if (!listed.has(id)) this.pendingRegistrations.delete(id);
+    };
+    rememberLocal();
+    const response = await this.options.cloud.listProfiles();
+    // One query each instead of two per profile: a 10,000-profile roster polled every second
+    // otherwise holds the main thread, which also carries every browser's proxy traffic.
+    const cachedProfiles = this.options.store.listRosterFields();
+    this.backfillProxyCache(response.profiles, cachedProfiles);
+    rememberLocal();
+    const parkedSessions = newestParkedSessions(queue.list(accountId));
+    const launches = new Map(this.options.store.listLaunches().map((launch) => [launch.profileId, launch]));
     return {
       profiles: response.profiles
         .filter((profile) => profile.trashedAt === null)
         .map((profile) => {
-          const launch = this.options.store.getLaunch(profile.id);
-          const cached = this.options.store.getProfile(profile.id);
+          const launch = launches.get(profile.id);
+          const cached = cachedProfiles.get(profile.id);
+          // Roster fields lack the identity, so only an open profile reads its full stored copy.
+          const stored = launch ? this.options.store.getProfile(profile.id) : null;
           const parked = parkedSessions.get(profile.id);
+          const upload = launch ? this.uploads.get(profile.id) : undefined;
+          // A parked session means Cloud took another device's copy; its own notice covers that.
+          const unsavedSince = upload?.failingSince !== undefined && upload.failures >= CLOUD_UPLOAD_FAILURES_SHOWN
+            ? upload.failingSince
+            : parked ? undefined : this.closedUnsaved.get(profile.id);
           const localRegistrationIds = localRegistrations.get(profile.id);
           const otherActiveOpens = profile.activeOpens.filter(
             (open) => !localRegistrationIds?.has(open.registrationId),
@@ -478,6 +579,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
           return {
             id: profile.id,
             ...(cached?.engine === "firefox" ? { engine: "firefox" as const } : {}),
+            ...(cached?.chromiumRuntime ? { chromiumRuntime: cached.chromiumRuntime } : {}),
             name: profile.name,
             group: profile.group,
             platform: profile.platform,
@@ -492,12 +594,14 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
             running: !!launch,
             ...(launch?.engine === "firefox" ? {} : { debugPort: launch?.debugPort }),
             startedAt: launch?.startedAt,
+            ...(stored && launchIdentityChanged(stored, launch) ? { restartPending: true } : {}),
             lockedBy: otherActiveOpens.length > 0
               ? `${otherActiveOpens.length} other session(s)`
               : null,
             permission: profile.permission,
             version: profile.version,
             ...(parked ? { parkedSession: { savedAt: parked.createdAt, reason: parked.error } } : {}),
+            ...(unsavedSince !== undefined ? { cloudUnsavedSince: unsavedSince } : {}),
           };
         }),
       healthSources: [],
@@ -512,7 +616,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
    * next polls without blocking this one. A version change on a profile cached
    * this run (a remote edit) triggers a refetch the same way.
    */
-  private backfillProxyCache(profiles: readonly CloudProfileSummary[]): void {
+  private backfillProxyCache(profiles: readonly CloudProfileSummary[], cached: ReadonlyMap<string, unknown>): void {
     if (this.proxyBackfillTask || this.shuttingDown) return;
     const now = Date.now();
     const candidates = profiles
@@ -522,7 +626,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
         if (cachedVersion === profile.version) return false;
         // Cached by an earlier run at an unknown version: keep what we have
         // rather than re-downloading the whole roster on every start.
-        if (cachedVersion === undefined && this.options.store.getProfile(profile.id)) return false;
+        if (cachedVersion === undefined && cached.has(profile.id)) return false;
         const attempted = this.proxyCacheAttempts.get(profile.id);
         return attempted === undefined || now - attempted > PROXY_BACKFILL_RETRY_MS;
       })
@@ -536,11 +640,15 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
           const response = await this.options.cloud.getProfile(summary.id);
           const { profile } = decodePortableProfile(response.payload);
           if (profile.id !== summary.id) continue;
-          // A locally open profile's live state owns the cached row.
-          if (this.options.store.getLaunch(summary.id)) continue;
+          // A locally open profile's live state owns the cached row. An open in progress has not
+          // recorded its launch yet: a write now would abort that launch as "profile changed".
+          if (this.options.store.getLaunch(summary.id) || this.transitions.has(summary.id)) continue;
           this.options.store.upsertProfile(profile);
           this.options.store.setTimezone(profile.id, profile.timezone);
+          this.options.store.setHardware(profile.id, profile.hardware);
           this.proxyCacheVersions.set(summary.id, response.profile.version);
+          // A profile synced from another device may need a Firefox font pack here.
+          this.options.launcher.prefetchFirefoxFontPacks?.([profile]);
         } catch {
           // Transient Cloud errors: the attempt stamp keeps retries spaced out.
         }
@@ -588,11 +696,13 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
   async create(profile: Profile): Promise<{ id: string }> {
     this.requireContext(false);
     const created = await this.options.cloud.createProfile({
-      payload: encodePortableProfile(profile),
+      payload: encodePortableProfile(completeProfileFingerprint(profile)),
     });
     if (created.profile.id !== profile.id) {
       throw new Error("Cloud returned a mismatched created profile");
     }
+    // This device saves a Cloud profile only when it opens it, so start its browser download now.
+    this.options.launcher.prefetchBrowserRuntimes?.([profile]);
     return { id: profile.id };
   }
 
@@ -601,7 +711,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     const ids = profiles.map((profile) => profile.id);
     const imported = await this.options.cloud.importProfiles({
       destination,
-      profiles: profiles.map((profile) => encodePortableProfile(profile, profile.sessionBundle)),
+      profiles: profiles.map((profile) => encodePortableProfile(completeProfileFingerprint(profile), profile.sessionBundle)),
     });
     if (
       imported.imported !== ids.length
@@ -610,6 +720,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     ) {
       throw new Error("Cloud returned a mismatched profile import result");
     }
+    this.options.launcher.prefetchBrowserRuntimes?.(profiles);
     return imported;
   }
 
@@ -669,7 +780,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     };
 
     try {
-      await this.submitPending(queue, accountId);
+      await this.submitPending(queue, accountId, undefined, profileId);
       const pendingForProfile = queue.list(accountId)
         .filter((pending) => pending.profileId === profileId);
       if (pendingForProfile.some((pending) => pending.status !== "conflict")) {
@@ -679,7 +790,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       if (pendingForProfile.some(isResavableConflict)) {
         return { ok: false, error: RESAVE_PENDING_ERROR };
       }
-      const hasTerminalConflict = pendingForProfile.some((pending) => pending.status === "conflict");
+      let hasTerminalConflict = pendingForProfile.some((pending) => pending.status === "conflict");
       if (queue.getOpen(profileId, accountId)) {
         return { ok: false, error: "Cloud profile recovery must finish before opening" };
       }
@@ -689,6 +800,9 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
 
       stage = "cloud_registration";
       logStage("cloud_registration");
+      // The launch below reuses this lookup; a proxy that Cloud changed gets its own.
+      const cachedProxy = this.options.store.getProfile(profileId)?.proxy;
+      if (cachedProxy) this.options.launcher.prefetchProxyExit?.(cachedProxy);
       const opened = await this.options.cloud.openProfile(profileId, { deviceId });
       registrationId = opened.registrationId;
       this.diagnosticEvents.record("cloud_registered");
@@ -724,18 +838,41 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
 
       stage = "payload_restore";
       logStage("payload_restore");
-      const { profile, sessionBundle } = decodePortableProfile(opened.payload);
-      if (profile.id !== profileId) throw new Error("Cloud returned a mismatched profile payload");
-      this.options.store.upsertProfile(profile);
-      this.options.store.setTimezone(profile.id, profile.timezone);
+      const { profile: decoded, sessionBundle, newIdentity } = decodePortableProfile(opened.payload);
+      if (decoded.id !== profileId) throw new Error("Cloud returned a mismatched profile payload");
+      // Another computer started a new identity, and its empty session is still the Cloud copy. This
+      // computer's data of the old identity goes once; the marker stops a second delete after a crash.
+      if (newIdentity) {
+        // A marker this device cannot read fails the open here, and nothing is deleted.
+        stage = "new_identity";
+        if (!this.options.launcher.newIdentityApplied(profileId, newIdentity)) {
+          logStage("new_identity");
+          await this.options.launcher.resetUserData(profileId);
+          this.options.store.resetIdentity(completeProfileFingerprint(decoded));
+          this.discardSessions(profileId);
+          hasTerminalConflict = false;
+          this.options.launcher.recordNewIdentity(profileId, newIdentity);
+          this.log(`${profileId}: applied a new identity from another device; deleted this device's browser data`);
+        }
+        stage = "payload_restore";
+      }
+      this.options.store.upsertProfile(completeProfileFingerprint(decoded));
+      this.options.store.setTimezone(decoded.id, decoded.timezone);
+      this.options.store.setHardware(decoded.id, decoded.hardware);
+      const profile = this.options.store.getProfile(profileId)!;
       this.proxyCacheVersions.set(profileId, opened.baseVersion);
 
       stage = "browser_launch";
       logStage("browser_launch");
       const { chromeArgs, startupUrls } = splitLaunchUrls(launchArgs);
       const signature = sessionBundleSignature(sessionBundle);
-      const restoreNativeSession = startupUrls.length === 0 &&
-        this.options.launcher.matchesCloudSession(profileId, signature);
+      // Start URLs open beside the session; they never choose the older Cloud copy over this device's.
+      let restoreNativeSession = this.options.launcher.matchesCloudSession(profileId, signature);
+      // Native cookies written under another Windows account are unreadable here.
+      if (restoreNativeSession && (await this.options.launcher.nativeSessionReadable?.(profileId)) === false) {
+        restoreNativeSession = false;
+        this.log(`${profileId}: local cookie key belongs to another Windows account; restoring from the Cloud copy`);
+      }
       // An interrupted restore must not leave partially replaced disk state trusted.
       this.options.launcher.recordCloudSession(profileId, null);
       const startBrowser = async () => {
@@ -746,6 +883,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
           resetStorage: !restoreNativeSession && bundleHasRestorableLogin(sessionBundle),
           sessionBaseVersion: PENDING_SESSION_BASE_VERSION,
           headless: options.headless,
+          keepAliveWithoutWindows: true,
         });
       };
       let launched: Awaited<ReturnType<typeof startBrowser>>;
@@ -808,7 +946,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       }
       // ONE CDP attach: restore the authoritative bundle (no-op attach-free when
       // the bundle is empty) and open explicit pages after its saved tabs.
-      const home = platformHomeUrl(profile.platform, bundleTelegramClient(sessionBundle) ?? "a");
+      const home = platformHomeUrl(profile.platform, telegramHomeClient(sessionBundle));
       const savedTabs = bundleTabUrls(sessionBundle);
       const urls = startupUrls.length > 0
         ? startupUrls
@@ -816,11 +954,22 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
           ? [home]
           : [];
       let navigationWarning: string | undefined;
+      const nativeState = restoreNativeSession && !!(launched.nativeSessionRestored || launched.nativeSessionLoaded);
+      this.log(`${profileId}: Cloud open restores ${nativeState ? "this device's session" : "the Cloud copy"}`);
       try {
         // Portable seeding blanks origin pages and replaces tabs. Native restore
         // already has newer local state and preserves the full Chromium layout.
-        if (!restoreNativeSession || !launched.nativeSessionRestored) {
+        if (!nativeState) {
           await this.options.applySession(verifiedLaunch.ws, sessionBundle, urls);
+        } else if (!launched.nativeSessionRestored && savedTabs.length + urls.length > 0) {
+          // Chromium loaded this device's last session but showed no page. Its cookies are at least
+          // as new as the Cloud copy, so open the saved tabs without replacing them.
+          await this.options.launcher.navigate(verifiedLaunch.ws, [...savedTabs, ...urls], true)
+            .catch(() => { throw new SessionRestoreError("navigation", "failed"); });
+        } else if (launched.nativeSessionRestored && startupUrls.length > 0) {
+          // Start URLs open in new tabs beside the restored session.
+          await this.options.launcher.navigate(verifiedLaunch.ws, startupUrls)
+            .catch(() => { throw new SessionRestoreError("navigation", "failed"); });
         }
       } catch (error) {
         if (error instanceof SessionRestoreError && error.operation === "navigation") {
@@ -863,24 +1012,41 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
         profileId,
         registrationId,
         expectedVersion: opened.baseVersion,
-        payload: encodePortableProfile(profile, sessionBundle),
+        // The stored profile carries the timezone the launch took from the proxy exit. A New identity
+        // token this open downloaded stays in its own checkpoints and close, so other devices still see it.
+        payload: encodePortableProfile(this.options.store.getProfile(profileId) ?? profile, sessionBundle, newIdentity),
         readyToSubmit: false,
+      });
+      // Cloud already holds the session this open restored.
+      this.uploads.set(profileId, {
+        registrationId, dirty: false, soon: false, loginSignature: sessionLoginSignature(sessionBundle),
+        lastAttemptAt: 0, failures: 0, unsupported: false,
       });
       const captureSeed = sessionCaptureSeed(sessionBundle);
       this.checkpointSignatures.set(profileId, {
         registrationId,
         signature,
+        tabs: bundleTabUrls(sessionBundle),
         origins: new Set(captureSeed.origins),
         ...(captureSeed.telegramClient ? { telegramClient: captureSeed.telegramClient } : {}),
       });
-      if (!navigationWarning) this.recordCloudSessionSignature(profileId, signature);
+      // A failed page open leaves this device's session untouched, so it stays trusted.
+      if (!navigationWarning || nativeState) this.recordCloudSessionSignature(profileId, signature);
 
       // Startup navigation already happened inside the single restore attach above.
       this.diagnosticEvents.record("open_running");
       this.startHeartbeat(profileId);
+      const lapsed = opened.lapsedOpens?.[0];
+      const lapsedWarning = !lapsed
+        ? undefined
+        : lapsed.checkpointAt
+          ? `${lapsed.deviceLabel} did not close this profile. This is the copy it saved to Cloud at ${new Date(lapsed.checkpointAt).toLocaleString()}.`
+          : `${lapsed.deviceLabel} did not close this profile. Its changes after it opened the profile are not in Cloud.`;
       const warnings = [
         navigationWarning,
         hasTerminalConflict ? TERMINAL_CONFLICT_WARNING : undefined,
+        lapsedWarning,
+        launched.warning,
       ].filter((warning): warning is string => !!warning);
       return {
         ok: true,
@@ -899,7 +1065,9 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       }
       this.diagnosticEvents.record("open_failed");
       this.log(`${profileId}: open FAILED at ${lastLoggedStage} after ${Date.now() - openStartedAt}ms`);
-      const code = errorCode(error);
+      // payload_restore only checks the downloaded profile and stores it on this
+      // device: a failure there is the payload, never the network.
+      const code = stage === "payload_restore" ? "invalid_payload" : errorCode(error);
       const failureStage = error instanceof SessionRestoreError
         ? `session_restore/${error.operation}`
         : error instanceof BrowserLaunchError
@@ -907,9 +1075,10 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
           : stage;
       // Before registration only the local pending-sync queue is touched, so a
       // failure there is a local queue/database error whose message holds no
-      // session material and is the only clue an operator gets.
+      // session material and is the only clue an operator gets. Payload checks
+      // name the field that failed (e.g. "profile cookie 3 ..."), not session or login values.
       // Launcher identity checks name only local runtime state; restore errors may carry page detail.
-      const localDetail = error instanceof Error && (stage === "pending_sync" || identityCheckFailed)
+      const localDetail = error instanceof Error && (stage === "pending_sync" || stage === "payload_restore" || identityCheckFailed)
         ? `: ${error.message}` : "";
       const guidance = error instanceof BrowserLaunchError && error.guidance ? `: ${error.guidance}` : "";
       this.log(`${profileId}: Cloud open failed at ${failureStage} (${code}, ${safeErrorType(error)})${localDetail}${guidance}`);
@@ -1021,10 +1190,16 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       } catch (error) {
         return { ok: false, error: openProfileError(error) };
       }
+      // A session saved under another fingerprint (before a new identity) would log the new one in as the old.
+      if (parked.payload.profile.fingerprintSeed !== opened.payload.profile.fingerprintSeed) {
+        await this.options.cloud.abandon(opened.registrationId).catch(() => {});
+        return { ok: false, error: "This profile has a new fingerprint since that session was saved, so the session cannot be restored." };
+      }
       try {
         const response = await this.options.cloud.closeOpen(opened.registrationId, {
           expectedVersion: opened.baseVersion,
-          payload: { ...opened.payload, session: parked.payload.session },
+          // A parked session never carries a New identity token.
+          payload: { ...opened.payload, session: withoutNewIdentity(parked.payload.session) },
         });
         if (!response.ok) {
           await this.options.cloud.abandon(opened.registrationId).catch(() => {});
@@ -1041,9 +1216,14 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
   }
 
   async close(profileId: string): Promise<CloudBrowserCloseResult> {
+    return this.closeOnce(profileId, true);
+  }
+
+  /** Without `stopOnCaptureFailure`, a failed final capture leaves the browser open for the caller. */
+  private async closeOnce(profileId: string, stopOnCaptureFailure: boolean): Promise<CloudBrowserCloseResult> {
     const existing = this.closing.get(profileId);
     if (existing) return existing;
-    const promise = this.withProfileTransition(profileId, () => this.doClose(profileId));
+    const promise = this.withProfileTransition(profileId, () => this.doClose(profileId, stopOnCaptureFailure));
     this.closing.set(profileId, promise);
     try {
       return await promise;
@@ -1052,7 +1232,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     }
   }
 
-  private async doClose(profileId: string): Promise<CloudBrowserCloseResult> {
+  private async doClose(profileId: string, stopOnCaptureFailure: boolean): Promise<CloudBrowserCloseResult> {
     this.diagnosticEvents.record("close_started");
     const { queue, accountId } = this.requireContext(false);
     let open = queue.getOpen(profileId, accountId);
@@ -1130,6 +1310,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       return this.closeResultForOpen(open, queue);
     }
 
+    let captureFailed = false;
     try {
       const profile = this.options.store.getProfile(profileId);
       if (!profile) throw new Error("Cloud profile cache is missing");
@@ -1138,7 +1319,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       if (!verifiedLaunch || !this.isExactRunningLaunch(open, verifiedLaunch)) {
         throw new Error("Cloud browser identity changed before session capture");
       }
-      const sessionBundle = await this.captureSession(open, queue, verifiedLaunch.ws);
+      const sessionBundle = await this.captureSession(open, queue, verifiedLaunch.ws, false, true);
       await this.options.launcher.verifyRunningIdentity(profileId);
       const capturedLaunch = this.options.store.getLaunch(profileId);
       if (!capturedLaunch || !this.isExactRunningLaunch(open, capturedLaunch)) {
@@ -1151,15 +1332,21 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
         .find((capture) => !capture.readyToSubmit && capture.status !== "conflict");
       if (!pending) throw new Error("Cloud checkpoint is missing after session capture");
       this.diagnosticEvents.record("session_captured");
+      this.closedUnsaved.delete(profileId);
       if (!queue.setOpenCleanup(profileId, accountId, open.registrationId, "sync")) {
         this.diagnosticEvents.record("cleanup_retained");
         this.startHeartbeat(profileId);
         return this.teardownUnconfirmed();
       }
     } catch (error) {
-      this.diagnosticEvents.record("cleanup_retained");
-      this.startHeartbeat(profileId);
-      throw new Error(`Cloud session capture failed (${errorCode(error)}); browser left open`);
+      if (!stopOnCaptureFailure || !this.prepareStopWithoutCapture(open, queue)) {
+        this.log(`${profileId}: Cloud session capture failed (${errorCode(error)})${stopOnCaptureFailure ? "; browser left open" : ""}`);
+        this.diagnosticEvents.record("cleanup_retained");
+        this.startHeartbeat(profileId);
+        throw new Error(CAPTURE_KEPT_OPEN_ERROR);
+      }
+      captureFailed = true;
+      this.log(`${profileId}: Cloud session capture failed (${errorCode(error)}); stopping the browser with the last saved copy`);
     }
 
     const stopLaunch = this.options.store.getLaunch(profileId);
@@ -1176,17 +1363,42 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     await this.stopHeartbeatAndWait(profileId);
     this.diagnosticEvents.record("browser_stopped");
 
-    if (!queue.finalizeOpenCheckpoint(profileId, accountId, open.registrationId)) {
+    const failed = captureFailed ? { captureFailed: true as const } : {};
+    if (!this.finalizeOpenCheckpoint(open, queue)) {
       this.diagnosticEvents.record("cleanup_retained");
-      return this.closeResultForOpen(open, queue);
+      return { ...this.closeResultForOpen(open, queue), ...failed };
     }
     this.clearCheckpointSignature(open);
     if (this.options.accountId() === accountId) {
-      await this.submitPending(queue, accountId);
+      await this.submitPending(queue, accountId, undefined, profileId);
     }
     const result = this.closeResultForOpen(open, queue);
     this.diagnosticEvents.record(result.sync === "complete" ? "session_synced" : "cleanup_retained");
-    return result;
+    return { ...result, ...failed };
+  }
+
+  /**
+   * The final capture failed: let the browser stop anyway and finish with the open's last
+   * checkpoint. Cloud gets that checkpoint, and the newer state stays on this device's disk. Its
+   * native-session marker names that checkpoint, so the next open here restores the newer state
+   * and saves it to Cloud. Without a checkpoint, nothing would tie the state on disk to the Cloud
+   * copy, so the browser stays open.
+   */
+  private prepareStopWithoutCapture(open: PendingOpenSession, queue: PendingSyncQueue): boolean {
+    try {
+      const current = queue.getOpen(open.profileId, open.accountId);
+      const launch = this.options.store.getLaunch(open.profileId);
+      if (
+        !current || current.registrationId !== open.registrationId || current.cleanupMode ||
+        !launch || !this.isExactRunningLaunch(current, launch) ||
+        !this.pendingCapturesForOpen(current, queue).some((capture) => !capture.readyToSubmit && capture.status !== "conflict") ||
+        !queue.setOpenCleanup(open.profileId, open.accountId, open.registrationId, "sync")
+      ) return false;
+    } catch {
+      return false;
+    }
+    this.closedUnsaved.set(open.profileId, Date.now());
+    return true;
   }
 
   private teardownUnconfirmed(): CloudBrowserCloseResult {
@@ -1251,6 +1463,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     const state: CloudCheckpointState = {
       registrationId: open.registrationId,
       signature: bundle ? sessionBundleSignature(bundle) : "",
+      tabs: bundleTabUrls(bundle ?? ""),
       origins: new Set(captureSeed.origins),
       ...(captureSeed.telegramClient ? { telegramClient: captureSeed.telegramClient } : {}),
     };
@@ -1310,6 +1523,25 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     return this.finishStoppedOpen(current, queue);
   }
 
+  private finalizeOpenCheckpoint(open: PendingOpenSession, queue: PendingSyncQueue): boolean {
+    const tabs = this.options.launcher.closedFirefoxTabs?.(open.profileId, open);
+    const checkpoint = tabs === undefined ? undefined : this.pendingCapturesForOpen(open, queue)
+      .find((capture) => !capture.readyToSubmit && capture.status !== "conflict");
+    if (checkpoint) {
+      const session = { ...checkpoint.payload.session, tabs };
+      queue.enqueue({
+        accountId: open.accountId,
+        profileId: open.profileId,
+        registrationId: open.registrationId,
+        expectedVersion: checkpoint.expectedVersion,
+        payload: { ...checkpoint.payload, session },
+        readyToSubmit: false,
+      });
+      this.recordCloudSessionSignature(open.profileId, sessionBundleSignature(JSON.stringify(session)));
+    }
+    return queue.finalizeOpenCheckpoint(open.profileId, open.accountId, open.registrationId);
+  }
+
   private async finishStoppedOpen(
     open: PendingOpenSession,
     queue: PendingSyncQueue,
@@ -1317,10 +1549,10 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
   ): Promise<boolean> {
     const captures = this.pendingCapturesForOpen(open, queue);
     if (captures.length > 0) {
-      if (!queue.finalizeOpenCheckpoint(open.profileId, open.accountId, open.registrationId)) return false;
+      if (!this.finalizeOpenCheckpoint(open, queue)) return false;
       this.clearCheckpointSignature(open);
       if (current() && this.options.accountId() === open.accountId) {
-        await this.submitPending(queue, open.accountId, current);
+        await this.submitPending(queue, open.accountId, current, open.profileId);
       }
       const retainedCaptures = this.pendingCapturesForOpen(open, queue);
       if (retainedCaptures.length > 0) {
@@ -1342,33 +1574,66 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     if (this.checkpointSignatures.get(open.profileId)?.registrationId === open.registrationId) {
       this.checkpointSignatures.delete(open.profileId);
     }
+    if (this.uploads.get(open.profileId)?.registrationId === open.registrationId) {
+      this.uploads.delete(open.profileId);
+    }
   }
 
+  /**
+   * `openTabsOnly` reads only origins with an open tab, so no temporary page opens, and keeps the
+   * saved storage of every other origin from the current checkpoint. An origin that the worker
+   * cannot read keeps its storage from the checkpoint too. `retry` reads once more after a
+   * failure that did not use up the worker's time limit.
+   */
   private async captureSession(
     open: PendingOpenSession,
     queue: PendingSyncQueue,
     endpoint: string,
+    openTabsOnly = false,
+    retry = false,
+    background = false,
   ): Promise<string> {
     const state = this.checkpointState(open, queue);
+    const checkpoint = this.pendingCapturesForOpen(open, queue)
+      .find((capture) => !capture.readyToSubmit && capture.status !== "conflict")?.payload.session;
+    if (openTabsOnly && !checkpoint) throw new Error("Cloud checkpoint is missing before an open-tab capture");
+    const saved = checkpoint ? sessionCaptureSeed(JSON.stringify(checkpoint)).saved : undefined;
     const captureSeed: SessionCaptureSeed = {
-      origins: [...state.origins].sort(),
+      origins: openTabsOnly ? [] : [...state.origins].sort(),
       ...(state.telegramClient ? { telegramClient: state.telegramClient } : {}),
+      ...(openTabsOnly ? { openTabsOnly } : {}),
+      ...(saved ? { saved } : {}),
     };
     const monitor = this.dirtyMonitors.get(open.profileId);
     const suspended = monitor?.registrationId === open.registrationId ? monitor : undefined;
     if (suspended) this.stopStorageWatchers(suspended);
     try {
+      const read = async () => {
+        const startedAt = performance.now();
+        try {
+          return await this.options.readSession(endpoint, captureSeed, background ? { background } : undefined);
+        } catch (error) {
+          // A skipped background capture is not a failure; the caller tries again later.
+          if (isWorkerBusy(error)) throw error;
+          this.diagnosticEvents.record("checkpoint_capture_failed");
+          this.log(`${open.profileId}: Cloud session capture failed (${errorCode(error)}, ${safeErrorType(error)}, stage=${captureFailureStage(error)}, elapsedMs=${Math.round(performance.now() - startedAt)})`);
+          throw error;
+        }
+      };
       let bundle: string;
-      const startedAt = performance.now();
       try {
-        bundle = await this.options.readSession(endpoint, captureSeed);
+        bundle = await read();
       } catch (error) {
-        this.diagnosticEvents.record("checkpoint_capture_failed");
-        this.log(`${open.profileId}: Cloud session capture failed (${errorCode(error)}, ${safeErrorType(error)}, stage=${captureFailureStage(error)}, elapsedMs=${Math.round(performance.now() - startedAt)})`);
-        throw error;
+        if (!retry || errorCode(error) === "timeout") throw error;
+        bundle = await read();
       }
       try {
+        if (openTabsOnly) bundle = keepUncapturedOrigins(bundle, saved);
         const captured = parseCapturedSessionBundle(bundle);
+        if (captured.tabs === undefined) bundle = JSON.stringify({
+          ...captured,
+          tabs: this.options.launcher.closedFirefoxTabs?.(open.profileId, open) ?? state.tabs,
+        });
         for (const origin of captured.origins) state.origins.add(origin.origin);
         if (captured.telegramClient) state.telegramClient = captured.telegramClient;
       } catch (error) {
@@ -1420,6 +1685,8 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     const prior = this.checkpointSignatures.get(open.profileId);
     if (prior?.registrationId === open.registrationId && prior.signature === signature) {
       this.recordCloudSessionSignature(open.profileId, signature);
+      // Cloud already holds this exact session.
+      if (!this.uploadState(open).dirty) this.closedUnsaved.delete(open.profileId);
       this.diagnosticEvents.record("checkpoint_unchanged");
       return "unchanged";
     }
@@ -1428,20 +1695,99 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       profileId: open.profileId,
       registrationId: open.registrationId,
       expectedVersion: open.expectedVersion,
-      payload: encodePortableProfile(profile, sessionBundle),
+      // Only the token this open downloaded, which its first checkpoint holds; never a new one.
+      payload: encodePortableProfile(profile, sessionBundle, this.openNewIdentity(open, queue)),
       readyToSubmit: false,
     });
     const state = this.checkpointState(open, queue);
     state.signature = signature;
+    state.tabs = bundleTabUrls(sessionBundle);
     this.checkpointSignatures.set(open.profileId, state);
     this.recordCloudSessionSignature(open.profileId, signature);
+    const upload = this.uploadState(open);
+    upload.dirty = true;
+    if (sessionLoginSignature(sessionBundle) !== upload.loginSignature) upload.soon = true;
     this.diagnosticEvents.record("checkpoint_saved");
     return "saved";
   }
 
-  private async refreshCheckpoint(open: PendingOpenSession, queue: PendingSyncQueue): Promise<void> {
+  /** The New identity token the open downloaded, kept in its current checkpoint. */
+  private openNewIdentity(open: PendingOpenSession, queue: PendingSyncQueue): string | undefined {
+    return this.pendingCapturesForOpen(open, queue)
+      .find((capture) => !capture.readyToSubmit && capture.status !== "conflict")?.payload.session.newIdentity;
+  }
+
+  private uploadState(open: PendingOpenSession): CloudUploadState {
+    const existing = this.uploads.get(open.profileId);
+    if (existing?.registrationId === open.registrationId) return existing;
+    // A registration this run did not open (app restart, lease renewal) may hold changes Cloud lacks.
+    const state: CloudUploadState = {
+      registrationId: open.registrationId, dirty: true, soon: false, loginSignature: "",
+      lastAttemptAt: 0, failures: 0, unsupported: false,
+    };
+    this.uploads.set(open.profileId, state);
+    return state;
+  }
+
+  /**
+   * Save the open's local checkpoint to Cloud while the browser stays open, so another device
+   * opens a recent copy even after a crash, sleep or network loss here. A login change is saved
+   * soon (the storage watcher captures it within seconds); other changes every few minutes, as
+   * each save is a new Cloud version. Runs inside the profile transition, so it never overlaps a
+   * close. Without the service endpoint, Cloud gets the session at close, as before.
+   */
+  private async uploadCheckpoint(open: PendingOpenSession, queue: PendingSyncQueue): Promise<void> {
+    const cloud = this.options.cloud;
+    const state = this.uploadState(open);
+    if (!cloud.checkpointOpen || state.unsupported || !state.dirty) return;
+    const now = Date.now();
+    if (now - state.lastAttemptAt < (state.soon ? this.cloudCheckpointSoonMs : this.cloudCheckpointIntervalMs)) return;
+    state.lastAttemptAt = now;
+    try {
+      // A `behind` reply means an earlier upload was saved but its reply was lost: adopt that
+      // version, then save this checkpoint on top of it.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const current = queue.getOpen(open.profileId, open.accountId);
+        if (!current || current.registrationId !== open.registrationId || current.cleanupMode) return;
+        const capture = this.pendingCapturesForOpen(current, queue)
+          .find((item) => !item.readyToSubmit && item.status !== "conflict");
+        if (!capture) return;
+        const saved = await cloud.checkpointOpen(open.registrationId, {
+          expectedVersion: capture.expectedVersion,
+          payload: capture.payload,
+        });
+        const behind = saved.status === "behind";
+        if (!queue.advanceOpenVersion(
+          open.profileId, open.accountId, open.registrationId, capture.expectedVersion, saved.version,
+          behind ? undefined : capture.id,
+        )) return;
+        if (behind) continue;
+        state.dirty = false;
+        state.soon = false;
+        state.loginSignature = sessionLoginSignature(JSON.stringify(capture.payload.session));
+        state.failures = 0;
+        delete state.failingSince;
+        this.closedUnsaved.delete(open.profileId);
+        this.diagnosticEvents.record("checkpoint_uploaded");
+        return;
+      }
+    } catch (error) {
+      if (error instanceof CloudApiError && error.status === 404) {
+        state.unsupported = true;
+        this.log(`${open.profileId}: Cloud has no live checkpoints; the session is saved at close`);
+        return;
+      }
+      state.failures++;
+      state.failingSince ??= now;
+      this.diagnosticEvents.record("checkpoint_upload_failed");
+      this.log(`${open.profileId}: Cloud checkpoint upload failed (${errorCode(error)})`);
+    }
+  }
+
+  /** Returns true when the capture was skipped because every Playwright worker was busy. */
+  private async refreshCheckpoint(open: PendingOpenSession, queue: PendingSyncQueue, openTabsOnly = false): Promise<boolean> {
     const launch = this.options.store.getLaunch(open.profileId);
-    if (!launch || !this.isExactRunningLaunch(open, launch)) return;
+    if (!launch || !this.isExactRunningLaunch(open, launch)) return false;
     try {
       await this.options.launcher.verifyRunningIdentity(open.profileId);
       const verified = this.options.store.getLaunch(open.profileId);
@@ -1452,8 +1798,8 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
         current.registrationId !== open.registrationId ||
         current.cleanupMode ||
         !this.isExactRunningLaunch(current, verified)
-      ) return;
-      const sessionBundle = await this.captureSession(current, queue, verified.ws);
+      ) return false;
+      const sessionBundle = await this.captureSession(current, queue, verified.ws, openTabsOnly, false, true);
       await this.options.launcher.verifyRunningIdentity(open.profileId);
       const captured = this.options.store.getLaunch(open.profileId);
       const latest = queue.getOpen(open.profileId, open.accountId);
@@ -1463,11 +1809,14 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
         latest.registrationId !== open.registrationId ||
         latest.cleanupMode ||
         !this.isExactRunningLaunch(latest, captured)
-      ) return;
+      ) return false;
       this.checkpointOpen(latest, queue, sessionBundle);
-    } catch {
+      await this.uploadCheckpoint(latest, queue);
+    } catch (error) {
       // Keep the last durable checkpoint when a background capture is inconclusive.
+      return isWorkerBusy(error);
     }
+    return false;
   }
 
   private async cleanupRestoringOpen(
@@ -1492,14 +1841,31 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
   }
 
   async heartbeatOnce(profileId: string): Promise<void> {
+    await this.beatOnce(profileId, false);
+  }
+
+  /** A retry only renews the lease; the next regular beat does the rest. */
+  private async beatOnce(profileId: string, retry: boolean): Promise<void> {
     const lease = await this.renewLeaseOnce(profileId);
     if (!lease) return;
+    if (lease.outcome === "transient" && !retry) this.retryHeartbeatSoon(profileId);
     if (lease.outcome === "terminal") {
       this.stopHeartbeatForRegistration(profileId, lease.accountId, lease.registrationId);
       await this.handleTerminalHeartbeat(profileId, lease);
       return;
     }
+    if (retry) return;
     await this.maintainOpenOnce(profileId, lease);
+  }
+
+  private retryHeartbeatSoon(profileId: string): void {
+    if (!this.timers.has(profileId) || this.heartbeatRetries.has(profileId)) return;
+    const timer = setTimeout(() => {
+      this.heartbeatRetries.delete(profileId);
+      if (this.timers.has(profileId)) void this.beatOnce(profileId, true).catch(() => {});
+    }, HEARTBEAT_RETRY_MS);
+    (timer as { unref?: () => void }).unref?.();
+    this.heartbeatRetries.set(profileId, timer);
   }
 
   private async renewLeaseOnce(profileId: string): Promise<CloudLeaseResult | null> {
@@ -1543,6 +1909,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
             registrationId: open.registrationId,
             outcome: "terminal",
             errorCode: error.code,
+            ...(error.currentVersion === undefined ? {} : { currentVersion: error.currentVersion }),
           };
         }
         this.diagnosticEvents.record("heartbeat_failed");
@@ -1628,16 +1995,6 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     }
 
     const active = await this.options.launcher.active(profileId).catch(() => true);
-    if (active) {
-      const hasPageTargets = await this.options.launcher.hasPageTargets(profileId).catch(() => true);
-      if (this.confirmNoPageTargets(profileId, registrationId, hasPageTargets)) {
-        this.diagnosticEvents.record("no_page_close_requested");
-        queueMicrotask(() => {
-          void this.close(profileId).catch(() => {});
-        });
-        return;
-      }
-    }
     if (!active) {
       const launch = this.options.store.getLaunch(profileId);
       let dead = !launch;
@@ -1672,6 +2029,14 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
         return;
       }
     }
+    // A full capture spawns a Playwright helper. With live storage watchers, every 60 s per
+    // browser was redundant load; still upload what the watchers captured.
+    const monitor = this.dirtyMonitors.get(profileId);
+    if (monitor?.registrationId === registrationId && monitor.watchers.length > 0
+      && ++monitor.heartbeats % HEARTBEAT_FULL_CAPTURE_EVERY !== 0) {
+      await this.uploadCheckpoint(open, context.queue);
+      return;
+    }
     await this.refreshCheckpoint(open, context.queue);
   }
 
@@ -1684,7 +2049,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
         return;
       }
       if (context.accountId !== lease.accountId) return;
-      const open = context.queue.getOpen(profileId, lease.accountId);
+      let open = context.queue.getOpen(profileId, lease.accountId);
       if (!open || open.registrationId !== lease.registrationId ||
         (open.phase !== "running" && open.phase !== "restoring")) return;
       this.diagnosticEvents.record("access_ended");
@@ -1756,6 +2121,23 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
         this.log(finished
           ? `${profileId}: Cloud access ended (${lease.errorCode}); browser stopped`
           : `${profileId}: Cloud access ended (${lease.errorCode}); browser was retained`);
+        return;
+      }
+      // Cloud reports the newest version this registration saved itself. A higher one than this
+      // device knows means a checkpoint reply was lost; renewing must compare against it.
+      if (
+        lease.errorCode === "version_conflict" && lease.currentVersion !== undefined &&
+        lease.currentVersion > open.expectedVersion &&
+        context.queue.advanceOpenVersion(profileId, lease.accountId, open.registrationId, open.expectedVersion, lease.currentVersion)
+      ) {
+        open = context.queue.getOpen(profileId, lease.accountId) ?? open;
+      }
+      const renewal = lease.errorCode === "version_conflict" ? await this.renewLapsedOpen(open, context.queue) : "failed";
+      if (renewal !== "failed") {
+        this.startHeartbeat(profileId);
+        this.log(renewal === "renewed"
+          ? `${profileId}: Cloud lease lapsed; the browser stays open under a fresh registration`
+          : `${profileId}: Cloud lease lapsed and Cloud could not be reached; renewal is retried`);
         return;
       }
       const secured = await this.captureAndStopOpen(open, context.queue, true);
@@ -1834,7 +2216,8 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
               continue;
             }
           }
-          if (!await this.captureAndStopOpen(open, queue, true, current)) {
+          // Not a close the user asked for: a survivor whose capture fails stays open and is retried.
+          if (!await this.captureAndStopOpen(open, queue, true, current, false)) {
             this.log("Cloud browser recovery remains pending; retained local ownership without blocking same-account login");
           }
           continue;
@@ -1925,11 +2308,45 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       launch.startedAt === open.startedAt;
   }
 
+  /**
+   * A heartbeat gap longer than the Cloud lease (laptop sleep, network outage)
+   * expires the registration even when nobody else wants the profile. Take a
+   * fresh registration for the still-running browser instead of closing it.
+   * Cloud refuses the fresh open while another device holds the profile, and a
+   * different base version means someone else wrote first: both keep the
+   * capture-and-stop path. Right after a wake the network is often not back
+   * yet, so an unreachable Cloud is retried on the next heartbeat.
+   */
+  private async renewLapsedOpen(open: PendingOpenSession, queue: PendingSyncQueue): Promise<"renewed" | "retry" | "failed"> {
+    const deviceId = this.options.deviceId();
+    const launch = this.options.store.getLaunch(open.profileId);
+    if (!deviceId || open.cleanupMode || !launch || !this.isExactRunningLaunch(open, launch)) return "failed";
+    let fresh: OpenProfileResponse;
+    try {
+      fresh = await this.options.cloud.openProfile(open.profileId, { deviceId });
+    } catch (error) {
+      // An expired token (refreshed within the hour), a timeout or throttling is no answer about the lease.
+      return error instanceof CloudApiError && error.status < 500 && !RETRYABLE_RENEWAL_STATUSES.has(error.status)
+        ? "failed"
+        : "retry";
+    }
+    if (
+      fresh.baseVersion === open.expectedVersion &&
+      queue.replaceOpenRegistration(open.profileId, open.accountId, open.registrationId, fresh.registrationId)
+    ) {
+      this.clearCheckpointSignature(open);
+      return "renewed";
+    }
+    await this.options.cloud.abandon(fresh.registrationId).catch(() => {});
+    return "failed";
+  }
+
   private async captureAndStopOpen(
     open: PendingOpenSession,
     queue: PendingSyncQueue,
     submitAfterStop: boolean,
     current: () => boolean = () => true,
+    stopOnCaptureFailure = true,
   ): Promise<boolean> {
     if (!current()) return false;
     const launch = this.options.store.getLaunch(open.profileId);
@@ -1940,7 +2357,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       if (!current()) return false;
       const verifiedLaunch = this.options.store.getLaunch(open.profileId);
       if (!verifiedLaunch || !this.isExactRunningLaunch(open, verifiedLaunch)) return false;
-      const sessionBundle = await this.captureSession(open, queue, verifiedLaunch.ws);
+      const sessionBundle = await this.captureSession(open, queue, verifiedLaunch.ws, false, true);
       if (!current()) return false;
       await this.options.launcher.verifyRunningIdentity(open.profileId);
       if (!current()) return false;
@@ -1953,8 +2370,10 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       if (!queue.setOpenCleanup(open.profileId, open.accountId, open.registrationId, "sync")) {
         return false;
       }
-    } catch {
-      return false;
+      this.closedUnsaved.delete(open.profileId);
+    } catch (error) {
+      if (!stopOnCaptureFailure || !current() || !this.prepareStopWithoutCapture(open, queue)) return false;
+      this.log(`${open.profileId}: Cloud session capture failed (${errorCode(error)}); stopping the browser with the last saved copy`);
     }
     if (!current()) return false;
     const stopLaunch = this.options.store.getLaunch(open.profileId);
@@ -1964,24 +2383,29 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       startedAt: stopLaunch.startedAt,
     }).catch(() => false)) return false;
     await this.stopHeartbeatAndWait(open.profileId);
-    if (!queue.finalizeOpenCheckpoint(open.profileId, open.accountId, open.registrationId)) return false;
+    if (!this.finalizeOpenCheckpoint(open, queue)) return false;
     this.clearCheckpointSignature(open);
     if (
       submitAfterStop && current() &&
       this.options.accountId() === open.accountId
     ) {
-      await this.submitPending(queue, open.accountId, current);
+      await this.submitPending(queue, open.accountId, current, open.profileId);
       if (current()) this.closeResultForOpen(open, queue);
     }
     return true;
   }
 
+  /** Pass profileId from lifecycle paths: they hold a host-wide admission slot, so they must
+   * not upload every other profile's backlog. The background retry covers the rest. */
   private submitPending(
     queue: PendingSyncQueue,
     accountId: string,
     current?: () => boolean,
+    profileId?: string,
   ): ReturnType<typeof retryPendingSync> {
-    return retryPendingSync(queue, this.options.cloud, accountId, current, this.options.deviceId());
+    return retryPendingSync(
+      queue, this.options.cloud, accountId, current, this.options.deviceId(), this.heartbeatMs / 2, profileId,
+    );
   }
 
   async retryPending(): Promise<void> {
@@ -2084,7 +2508,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
   }
 
   private startDirtyMonitor(profileId: string): void {
-    if (this.dirtyMonitorMs === 0 || this.dirtyMonitors.has(profileId)) return;
+    if (!this.storageCheckpoints || this.dirtyMonitors.has(profileId)) return;
     let context: { queue: PendingSyncQueue; accountId: string };
     try {
       context = this.requireContext(false);
@@ -2095,7 +2519,6 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     const launch = this.options.store.getLaunch(profileId);
     if (!open || open.phase !== "running" || open.cleanupMode || !launch
       || !this.isExactRunningLaunch(open, launch)) return;
-    const checkpoint = this.checkpointState(open, context.queue);
 
     const monitor: CloudDirtyMonitor = {
       registrationId: open.registrationId,
@@ -2106,52 +2529,15 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       dirty: false,
       captureInFlight: false,
       lastCaptureAt: 0,
+      heartbeats: 0,
     };
     this.dirtyMonitors.set(profileId, monitor);
-    const onDirty = () => this.markCheckpointDirty(profileId, monitor);
-    const onTarget = (origin: string | null) => {
-      if (this.dirtyMonitors.get(profileId) !== monitor) return;
-      if (origin) checkpoint.origins.add(origin);
-      onDirty();
-    };
-    if (launch.engine !== "firefox") {
-      try {
-        monitor.targetObserver = (this.options.observeTargets ?? observeBrowserTargets)(launch.ws, onTarget);
-      } catch {
-        // Filesystem watching and target polling remain active when observation is unavailable.
-      }
-    }
     this.startStorageWatchers(profileId, monitor);
     if (monitor.watchers.length === 0) this.diagnosticEvents.record("dirty_monitor_unavailable");
-
-    const poll = () => {
-      void this.options.launcher.pageTargetFingerprint(profileId, {
-        debugPort: monitor.debugPort,
-        startedAt: monitor.startedAt,
-      }).then((fingerprint) => {
-        if (this.dirtyMonitors.get(profileId) !== monitor || fingerprint === null) return;
-        for (const origin of targetFingerprintOrigins(fingerprint)) checkpoint.origins.add(origin);
-        if (monitor.targetFingerprint === undefined) {
-          monitor.targetFingerprint = fingerprint;
-        } else if (monitor.targetFingerprint !== fingerprint) {
-          monitor.targetFingerprint = fingerprint;
-          onDirty();
-        }
-      }).catch(() => {});
-    };
-    poll();
-    const set = this.options.setIntervalFn ?? ((fn: () => void, ms: number) => setInterval(fn, ms));
-    monitor.pollTimer = set(poll, this.dirtyMonitorMs);
-    const timer = monitor.pollTimer;
-    if (timer && typeof timer === "object" && "unref" in timer) {
-      (timer as { unref?: () => void }).unref?.();
-    }
   }
 
   private startStorageWatchers(profileId: string, monitor: CloudDirtyMonitor): void {
-    const watchPath = this.options.watchPath ?? ((path: string, dirty: () => void) =>
-      watch(path, { recursive: true }, () => dirty())
-    );
+    const watchPath = this.options.watchPath ?? watchBrowserStorage;
     const generation = ++monitor.watcherGeneration;
     for (const path of this.options.launcher.browserStorageWatchPaths(profileId)) {
       try {
@@ -2160,7 +2546,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
           this.markCheckpointDirty(profileId, monitor);
         }));
       } catch {
-        // Target polling remains active when a browser storage directory is unavailable.
+        // The heartbeat checkpoint remains when a browser storage directory is unavailable.
       }
     }
   }
@@ -2178,8 +2564,8 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
    * session would skip the next capture as "unchanged" and the edit would only
    * sync by luck. Drop the signature — payloads are re-encoded from the store
    * at capture time, so the next checkpoint or close carries the edit — and
-   * nudge the dirty monitor so that capture happens promptly (seconds), not at
-   * the next heartbeat.
+   * nudge the dirty monitor so that capture can happen before the next
+   * heartbeat.
    */
   noteProfileEdited(profileId: string): void {
     // Blank only the signature: the entry's capture seed must survive, and a
@@ -2215,7 +2601,8 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       const launch = this.options.store.getLaunch(profileId);
       if (!open || open.registrationId !== monitor.registrationId || open.cleanupMode || !launch
         || launch.debugPort !== monitor.debugPort || launch.startedAt !== monitor.startedAt) return;
-      await this.refreshCheckpoint(open, queue);
+      // Every worker was busy: keep the change pending so the re-arm below retries it.
+      if (await this.refreshCheckpoint(open, queue, true)) monitor.dirty = true;
     }).catch(() => {}).finally(() => {
       if (this.dirtyMonitors.get(profileId) !== monitor) return;
       monitor.lastCaptureAt = Date.now();
@@ -2228,12 +2615,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     const monitor = this.dirtyMonitors.get(profileId);
     if (!monitor) return;
     this.dirtyMonitors.delete(profileId);
-    if (monitor.pollTimer !== undefined) {
-      const clear = this.options.clearIntervalFn ?? ((handle: unknown) => clearInterval(handle as ReturnType<typeof setInterval>));
-      clear(monitor.pollTimer);
-    }
     if (monitor.debounceTimer) clearTimeout(monitor.debounceTimer);
-    try { monitor.targetObserver?.close(); } catch {}
     this.stopStorageWatchers(monitor);
   }
 
@@ -2250,20 +2632,76 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     const count = previous?.registrationId === registrationId ? previous.count + 1 : 1;
     this.missingPageObservations.set(profileId, { registrationId, count });
     if (count === 1) this.diagnosticEvents.record("no_page_observed");
-    return count >= 2;
+    return count >= WINDOW_CLOSED_CHECKS;
+  }
+
+  /**
+   * A browser that outlives its last window (macOS keeps it running; AliasMode Chromium and, on
+   * Windows and Linux, AliasMode Firefox are told to) is invisible to the user.
+   * Save it and stop it as the app's Close does. A script that closes every page and opens a
+   * new one at once keeps its browser: the page comes back before the checks in a row end.
+   */
+  async checkWindowsOnce(profileId: string): Promise<void> {
+    if (this.draining || this.shuttingDown || this.closing.has(profileId) || this.windowChecks.has(profileId)) return;
+    this.windowChecks.add(profileId);
+    try {
+      let context: { queue: PendingSyncQueue; accountId: string };
+      try {
+        context = this.requireContext(false);
+      } catch {
+        return;
+      }
+      const open = context.queue.getOpen(profileId, context.accountId);
+      const launch = this.options.store.getLaunch(profileId);
+      if (!open || open.cleanupMode || !launch || !this.isExactRunningLaunch(open, launch)) return;
+      const hasPageTargets = await this.options.launcher.hasPageTargets(profileId).catch(() => true);
+      if (this.closing.has(profileId) || !this.confirmNoPageTargets(profileId, open.registrationId, hasPageTargets)) return;
+      this.diagnosticEvents.record("no_page_close_requested");
+      this.log(`${profileId}: last browser window closed; saving the profile to Cloud`);
+      const closed = await this.closeOnce(profileId, false).then((result) => result.closed, () => false);
+      if (!closed) await this.stopWithoutCapture(profileId, open.registrationId);
+    } finally {
+      this.windowChecks.delete(profileId);
+    }
+  }
+
+  /** The capture failed: stop the windowless browser now and finish with the last saved checkpoint. */
+  private async stopWithoutCapture(profileId: string, registrationId: string): Promise<void> {
+    await this.withProfileTransition(profileId, async () => {
+      const { queue, accountId } = this.requireContext(false);
+      const open = queue.getOpen(profileId, accountId);
+      const launch = this.options.store.getLaunch(profileId);
+      if (
+        !open || open.registrationId !== registrationId || open.cleanupMode ||
+        !launch || !this.isExactRunningLaunch(open, launch) ||
+        // A page came back during the capture: leave that browser open, as the app's Close does.
+        await this.options.launcher.hasPageTargets(profileId).catch(() => true) ||
+        !this.prepareStopWithoutCapture(open, queue)
+      ) return;
+      const retained = queue.getOpen(profileId, accountId);
+      const stopped = !!retained && await this.retryCleanup(retained, queue);
+      if (!stopped) this.startHeartbeat(profileId);
+      this.log(stopped
+        ? `${profileId}: Cloud capture failed; stopped the browser and kept the last saved copy`
+        : `${profileId}: Cloud capture failed and the browser stop is not confirmed; retrying`);
+    }).catch(() => {});
   }
 
   private startHeartbeat(profileId: string): void {
     this.startDirtyMonitor(profileId);
     if (this.heartbeatMs === 0 || this.timers.has(profileId)) return;
     const set = this.options.setIntervalFn ?? ((fn: () => void, ms: number) => setInterval(fn, ms));
-    const timer = set(() => {
-      void this.heartbeatOnce(profileId);
-    }, this.heartbeatMs);
-    if (timer && typeof timer === "object" && "unref" in timer) {
-      (timer as { unref?: () => void }).unref?.();
+    const timers = [
+      // An unhandled rejection ends the sidecar, and with it every browser on Windows.
+      set(() => { void this.heartbeatOnce(profileId).catch(() => {}); }, this.heartbeatMs),
+      set(() => { void this.checkWindowsOnce(profileId).catch(() => {}); }, WINDOW_CHECK_MS),
+    ];
+    for (const timer of timers) {
+      if (timer && typeof timer === "object" && "unref" in timer) {
+        (timer as { unref?: () => void }).unref?.();
+      }
     }
-    this.timers.set(profileId, timer);
+    this.timers.set(profileId, timers);
   }
 
   private stopHeartbeatForRegistration(
@@ -2280,10 +2718,12 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
   private stopHeartbeat(profileId: string): Promise<CloudLeaseResult> | null {
     this.stopDirtyMonitor(profileId);
     this.missingPageObservations.delete(profileId);
-    const timer = this.timers.get(profileId);
-    if (timer !== undefined) {
+    clearTimeout(this.heartbeatRetries.get(profileId));
+    this.heartbeatRetries.delete(profileId);
+    const timers = this.timers.get(profileId);
+    if (timers !== undefined) {
       const clear = this.options.clearIntervalFn ?? ((handle: unknown) => clearInterval(handle as ReturnType<typeof setInterval>));
-      clear(timer);
+      for (const timer of timers) clear(timer);
       this.timers.delete(profileId);
     }
     return this.heartbeatInFlight.get(profileId)?.promise ?? null;

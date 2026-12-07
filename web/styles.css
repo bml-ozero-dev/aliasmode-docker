@@ -363,6 +363,16 @@ button:disabled { cursor: default; }
 .platform-pill .glyph.pm-tiktok { background: #0b0b0b; }
 .platform-pill .glyph.pm-linkedin { background: #0a66c2; }
 .platform-pill .glyph.pm-reddit { background: #ff4500; }
+.platform-pill .glyph.pm-youtube { background: #ff0000; }
+.platform-pill .glyph.pm-threads { background: #0b0b0b; }
+.platform-pill .glyph.pm-pinterest { background: #bd081c; }
+.platform-pill .glyph.pm-snapchat { background: #fffc00; color: #0b0b0b; }
+.platform-pill .glyph.pm-discord { background: #5865f2; }
+.platform-pill .glyph.pm-twitch { background: #9146ff; }
+.platform-pill .glyph.pm-gmail { background: #ea4335; }
+.platform-pill .glyph.pm-amazon { background: #232f3e; }
+.platform-pill .glyph.pm-ebay { background: #e53238; }
+.platform-pill .glyph.pm-etsy { background: #f16521; }
 .platform-pill .glyph.pm-other { background: var(--faint); }
 
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #cbd5e1; }
@@ -518,7 +528,9 @@ button:disabled { cursor: default; }
 .newrow .importbtn { width: 100%; height: 36px; padding: 0; }
 
 /* Primary navigation. */
-.sidenav { display: flex; flex-direction: column; gap: 2px; padding: 0 2px; }
+.sidenav { display: flex; flex-direction: column; gap: 2px; padding: 0 2px; min-height: 0; overflow-y: auto; }
+/* Rail tooltips extend past the navigation box. */
+.sidebar.collapsed .sidenav { overflow: visible; }
 .navitem {
   display: flex; align-items: center; gap: 10px; width: 100%;
   padding: 8px 10px; border: 0; border-radius: var(--r-md);
@@ -542,8 +554,22 @@ a.navitem { box-sizing: border-box; text-decoration: none; cursor: pointer; }
   font-size: 11px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums;
 }
 .navitem.active .cnt { color: var(--accent-ink); background: var(--raised); }
+/* Buy-proxies cart beside the Proxies item. A sibling of the button, since a
+   link cannot nest inside one. */
+.navrow { position: relative; }
+.navbuy {
+  position: absolute; top: 50%; right: 6px; transform: translateY(-50%);
+  display: grid; place-items: center; width: 26px; height: 26px;
+  color: var(--accent); border-radius: var(--r-sm);
+  transition: background .12s ease, color .12s ease;
+}
+.navbuy:hover { color: var(--on-fill); background: var(--accent-fill); }
+.navbuy:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.sidebar.collapsed .navbuy { display: none; }
 
 .sidesection { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 2px; margin-top: 16px; padding: 0 2px; }
+/* Keep two folder rows usable; navigation gives up height first. */
+.sidesection:has(.folders) { min-height: 140px; }
 .sidehead {
   display: flex; align-items: center; gap: 6px; width: 100%;
   padding: 5px 10px; border: 0; background: none;
@@ -574,7 +600,16 @@ a.navitem { box-sizing: border-box; text-decoration: none; cursor: pointer; }
   font-size: 11px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums;
 }
 .folder.active .cnt { color: var(--accent-ink); background: var(--raised); }
-.folder .gactions { display: none; gap: 1px; }
+.folder .gactions { display: inline-flex; gap: 1px; }
+.folder-select, .folder-toggle { padding: 0; border: 0; background: none; text-align: left; }
+.folder-toggle { flex: 0 0 auto; }
+.folder .gactions .folder-menu { position: fixed; min-width: 190px; }
+.folder .gactions .folder-menu button { width: 100%; height: auto; padding: 8px 9px; justify-content: flex-start; }
+.folder-breadcrumb { display: flex; flex-wrap: wrap; align-items: center; padding: 8px 14px 0; color: var(--muted); }
+.grant-control { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.grant-control small { color: var(--muted); }
+.newgroup:has(small) { flex-wrap: wrap; }
+.newgroup > small { width: 100%; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folder:hover .gactions { display: inline-flex; }
 .folder:hover .cnt { display: none; }
 .folder .gactions button {
@@ -839,7 +874,22 @@ td.col-no .no-text.custom { color: var(--accent-2-ink); }
 .name-cell .n { color: var(--ink); font-weight: 600; font-size: var(--t-base); letter-spacing: -0.01em; overflow: hidden; text-overflow: ellipsis; }
 .name-cell .sub { display: flex; align-items: center; gap: 6px; color: var(--faint); font-size: 11.5px; font-family: var(--mono); letter-spacing: -0.01em; }
 .name-cell .sub .live { display: inline-flex; align-items: center; gap: 4px; color: var(--success-ink); font-family: var(--font); font-weight: 600; }
-.name-cell .sub .lockedby {
+/* States that need a click (restart to apply, cookies at next start) get their own line, so
+   they stay readable in every language and never widen the row's actions. */
+.name-cell .status { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.status-chip {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+  padding: 1px 7px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--surface-sunken); color: var(--muted);
+  font-family: var(--font); font-size: 11px; font-weight: 550; line-height: 1.35; text-align: left; white-space: normal; min-width: 0; cursor: pointer;
+}
+.status-chip .icon { flex: none; }
+.status-chip:hover:not(:disabled) { color: var(--ink); }
+.status-chip.warn { color: var(--warn-ink); background: var(--warn-soft); border-color: var(--warn-line); }
+.status-chip:disabled { opacity: .6; cursor: default; }
+.pending-cookies { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow: auto; }
+.pending-cookies li { display: flex; gap: 10px; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+.name-cell .sub .lockedby, .name-cell .sub .unsaved {
   display: inline-flex; align-items: center; gap: 4px;
   color: var(--warn-ink); font-family: var(--font); font-size: 11px; font-weight: 550; white-space: nowrap;
 }
@@ -967,6 +1017,7 @@ td.col-tags .chip + .chip { margin-left: 4px; }
 .update-progress { width: min(360px, 100%); display: flex; flex-direction: column; gap: 3px; color: var(--muted); font-size: 12px; }
 .update-progress progress { width: 100%; height: 8px; accent-color: var(--accent); }
 .update-settings .update-progress { width: 100%; }
+.filterbar .update-progress { width: 220px; margin-left: auto; }
 
 /* Proxy checker and conditional NobleProxy offer in both profile dialogs. */
 .proxy-check-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
@@ -981,16 +1032,30 @@ td.col-tags .chip + .chip { margin-left: 4px; }
 .proxy-check-result.failed { color: var(--danger-ink); background: var(--danger-soft); border-color: var(--danger-line); }
 .proxy-check-result.unavailable { color: var(--muted); background: var(--surface-sunken); border-color: var(--line); }
 .proxy-referral {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
-  padding: 10px 11px; background: var(--accent-soft); border: 1px solid var(--accent-line); border-radius: var(--r-md);
+  display: flex; align-items: center; gap: 11px;
+  padding: 10px 12px; color: var(--ink); background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--r-md); text-decoration: none;
+  transition: background .12s ease, border-color .12s ease;
 }
-.proxy-referral strong { flex: 1 1 270px; min-width: 0; color: var(--ink); font-size: 12.5px; }
-.proxy-referral a {
-  flex: 0 0 auto; padding: 6px 10px; color: var(--on-fill); background: var(--accent-fill); border: 1px solid var(--accent-fill);
-  border-radius: var(--r-sm); font-size: 12px; font-weight: 650; text-decoration: none; white-space: nowrap;
+.proxy-referral:hover { background: var(--accent-soft); border-color: var(--accent-line); }
+.proxy-referral:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.proxy-referral-icon {
+  display: grid; place-items: center; flex: 0 0 32px; height: 32px;
+  color: var(--accent); background: var(--accent-soft); border-radius: var(--r-sm);
 }
-.proxy-referral a:hover { background: var(--accent-fill-hover); border-color: var(--accent-fill-hover); }
-.proxy-referral a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.proxy-referral:hover .proxy-referral-icon { background: var(--raised); }
+.proxy-referral-text { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.proxy-referral-text strong { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 12.5px; font-weight: 650; }
+.proxy-referral-text small { color: var(--muted); font-size: 11.5px; line-height: 1.45; }
+.proxy-referral-tag {
+  padding: 1px 7px; color: var(--accent-ink); background: var(--accent-soft); border: 1px solid var(--accent-line);
+  border-radius: var(--r-pill); font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; white-space: nowrap;
+}
+.proxy-referral-go { color: var(--muted); font-size: 14px; }
+/* Offer shown above the profile list after an import, with a dismiss button. */
+.import-offer { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; padding: 0 14px 12px; }
+.import-offer .proxy-referral { flex: 1; min-width: 0; }
+.proxy-referral:hover .proxy-referral-go { color: var(--accent); }
 
 /* Remote MCP settings card (Cloud mode). Fields/buttons reuse .fld and .btn;
    only the status pill and connect guide need their own rules. */
@@ -1222,6 +1287,7 @@ td.col-tags .chip + .chip { margin-left: 4px; }
 }
 .fingerprint-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 14px 13px; border-top: 1px solid var(--line); }
 .fingerprint-grid .hint { grid-column: 1 / -1; }
+.proxy-settings { display: flex; flex-direction: column; gap: 14px; padding: 14px 13px; border-top: 1px solid var(--line); }
 
 /* Segmented control: a small either/or choice that shows its options at rest,
    unlike a select. Used to pick one import source instead of stacking both. */
@@ -1453,6 +1519,12 @@ td.col-tags .chip + .chip { margin-left: 4px; }
 .auth-actions a:hover { text-decoration: underline; }
 .auth-actions button { padding: 0; color: var(--accent); background: none; border: 0; font-size: 12.5px; }
 .auth-actions button:hover:not(:disabled) { text-decoration: underline; }
+.auth-form input.code-input { max-width: 220px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 22px; letter-spacing: 8px; text-align: center; }
+.onboarding-card > .auth-hint { margin: 14px 0 0; color: var(--faint); font-size: 12px; }
+.local-choice { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 18px; }
+.onboarding-card .local-choice .mode-primary { margin-top: 0; }
+.continue-local { display: block; margin-top: 26px; padding: 0; color: var(--faint); background: none; border: 0; font-size: 12px; cursor: pointer; }
+.continue-local:hover:not(:disabled) { color: var(--muted); text-decoration: underline; }
 .mode-confirm { max-width: 460px; }
 .mode-confirm .modal-body p { margin: 0; color: var(--ink-soft); line-height: 1.65; }
 
@@ -1464,6 +1536,15 @@ td.col-tags .chip + .chip { margin-left: 4px; }
    (with Action pinned right), and the column chooser is the only thing that
    decides what is on screen. Below 760px the app forces the sidebar into the
    icon rail (RAIL_MEDIA in app.tsx) rather than hiding navigation. */
+/* Short windows and display scaling need folder space more than decoration. */
+@media (max-height: 720px) {
+  .sidebar { padding-top: 10px; padding-bottom: 10px; }
+  .sidebar .brandrow, .sidebar .newrow { padding-bottom: 8px; }
+  .sidebar .navitem { padding-top: 6px; padding-bottom: 6px; }
+  .sidesection { margin-top: 8px; }
+  .sidebar .sidefoot { margin-top: 6px; padding-top: 6px; }
+  .sidecredit { display: none; }
+}
 @media (max-width: 920px) {
   :root { --sidebar-w: 200px; }
   .workspace { margin: 10px auto; width: calc(100% - 20px); }
@@ -1597,9 +1678,10 @@ td.col-tags .chip + .chip { margin-left: 4px; }
 :root[data-theme="dark"] .btn.primary .icon,
 :root[data-theme="dark"] .btn.solid-danger .icon { color: currentColor; }
 
-/* Two brand marks are near-black and would vanish against a dark row. */
+/* Three brand marks are near-black and would vanish against a dark row. */
 :root[data-theme="dark"] .platform-pill .glyph.pm-x,
-:root[data-theme="dark"] .platform-pill .glyph.pm-tiktok {
+:root[data-theme="dark"] .platform-pill .glyph.pm-tiktok,
+:root[data-theme="dark"] .platform-pill .glyph.pm-threads {
   background: #f4f4f5; color: #0b0b0b;
 }
 
@@ -1649,6 +1731,14 @@ td.col-tags .chip + .chip { margin-left: 4px; }
 .scripts-library { display: grid; gap: 14px; }
 .scripts-library-search { display: flex; gap: 8px; }
 .scripts-library-search .input { flex: 1; }
+.script-ai { display: flex; gap: 12px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--accent-line); border-radius: var(--r-lg); box-shadow: var(--sh-xs); }
+.script-ai-body { display: flex; flex-direction: column; gap: 8px; flex: 1; min-width: 0; }
+.script-ai-body strong { color: var(--ink); font-size: 13.5px; font-weight: 600; }
+.script-ai-body p { margin: 0; color: var(--muted); font-size: 13px; }
+.script-ai-body textarea { width: 100%; resize: vertical; }
+.script-ai-body small { color: var(--muted); font-size: var(--t-xs); }
+.script-ai-fix { grid-column: 1 / -1; justify-self: start; }
+.chip.official { margin-left: 6px; vertical-align: middle; color: var(--accent-ink); background: var(--accent-soft); border-color: var(--accent-line); }
 .script-publication { display: grid; gap: 10px; padding-top: 2px; }
 .script-publication-preview { display: grid; gap: 2px; padding: 10px; color: var(--muted); background: var(--surface-sunken); border: 1px solid var(--line); border-radius: var(--r-sm); font-size: var(--t-sm); }
 .script-publication-preview b { color: var(--ink); }
@@ -1666,6 +1756,7 @@ td.col-tags .chip + .chip { margin-left: 4px; }
 .script-source, .script-log { max-height: 330px; margin: 0; padding: 10px; overflow: auto; color: var(--ink-soft); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-sunken); border: 1px solid var(--line); border-radius: var(--r-sm); font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .script-run-modal { max-width: 640px; }
 .script-inputs { min-height: 86px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.schedule-profiles { display: grid; gap: 6px; max-height: 180px; overflow-y: auto; padding: 8px; background: var(--surface-sunken); border: 1px solid var(--line); border-radius: var(--r-sm); }
 .script-credentials { display: flex; align-items: center; gap: 8px; color: var(--ink-soft); font-size: var(--t-sm); }
 .script-progress { display: grid; gap: 6px; padding: 10px; background: var(--surface-sunken); border: 1px solid var(--line); border-radius: var(--r-sm); }
 .script-profile { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 12px; color: var(--muted); font-size: var(--t-sm); }
