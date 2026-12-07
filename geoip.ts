@@ -3,8 +3,34 @@
 import { connect as netConnect, type Socket } from "node:net";
 import { startProxyRelay, type ProxyRelay } from "./proxy-relay.ts";
 import type { ProxySpec } from "./types.ts";
+import { proxyUrl } from "./proxy.ts";
+import { PrivacyPolicyError } from "./privacy-policy.mjs";
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<{ json(): Promise<any> }>;
+
+/** Launch gate: never resolve geography over the machine's direct connection. */
+export async function lookupVerifiedProxyTimezone(proxy: ProxySpec, fetchFn: FetchLike = fetch): Promise<string> {
+  if (!proxy?.host) throw new PrivacyPolicyError("未配置代理，无法确认出口时区。");
+  let relay: ProxyRelay | undefined;
+  try {
+    if (proxy.type !== "https") {
+      relay = await startProxyRelay({ type: proxy.type === "socks5" ? "socks5" : "http",
+        host: proxy.host, port: Number(proxy.port), user: proxy.user, pass: proxy.pass });
+    }
+    const proxyAddress = relay ? `http://127.0.0.1:${relay.port}` : proxyUrl(proxy);
+    for (const url of ["https://ipwho.is/?fields=success,timezone.id", "https://ipapi.co/json/"]) {
+      try {
+        const response = await fetchFn(url, { proxy: proxyAddress, signal: AbortSignal.timeout(5000) } as RequestInit);
+        const row = await response.json();
+        if (row?.success === false || row?.error) continue;
+        const timezone = typeof row?.timezone === "string" ? row.timezone : row?.timezone?.id;
+        if (typeof timezone !== "string" || !timezone.trim()) continue;
+        return new Intl.DateTimeFormat("en", { timeZone: timezone }).resolvedOptions().timeZone;
+      } catch { /* Try the second service through the same proxy, never direct. */ }
+    }
+    throw new PrivacyPolicyError("无法通过账号代理确认出口时区，已阻止启动。请检查代理后重试。");
+  } finally { relay?.close(); }
+}
 
 function readExactly(socket: Socket, length: number, timeoutMs: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {

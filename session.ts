@@ -220,6 +220,7 @@ export function canonicalUserPageUrl(value: unknown): string | null {
     if (parsed.searchParams.has("__aliasmode_session_capture__")
       || parsed.searchParams.has("__aliasmode_fingerprint__")
       || parsed.searchParams.has("__aliasmode_session_restore__")) return null;
+    if (["127.0.0.1", "localhost"].includes(parsed.hostname) && parsed.pathname === "/local/wps-review") return null;
     if (parsed.hostname === "127.0.0.1"
       && parsed.pathname === "/card"
       && parsed.searchParams.has("id")) return null;
@@ -1373,7 +1374,7 @@ async function restorePortableTabs(context: any, urls: readonly string[]): Promi
 
 /**
  * ONE CDP attach for the whole Cloud open: wait for the persistent context,
- * restore the authoritative bundle (skipped when empty), replace portable tabs,
+ * restore the authoritative bundle (skipped when empty), open only requested URLs,
  * then detach exactly once. Replaces the probe/restore/navigate chain of
  * separate connects that hung against CloakBrowser's CDP server on real devices.
  */
@@ -1385,7 +1386,9 @@ export async function applySessionToEndpoint(
 ): Promise<void> {
   const parsed = parseSessionBundle(bundle);
   const empty = isSessionBundleEmpty(parsed);
-  const navigationUrls = [...parsed.tabs, ...urls];
+  // Saved tabs describe the source browser; restoring account data must not
+  // replay its browsing activity. Navigation requires an explicit caller URL.
+  const navigationUrls = urls;
   if (options.connect) {
     const log = options.log ?? (() => {});
     const browser = await connectPersistentSessionBrowser(ws, options);

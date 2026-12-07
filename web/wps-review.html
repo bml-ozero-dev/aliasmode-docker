@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>登录好了？在这里保存 · 账号浏览器</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6fa;color:#233047;font:16px/1.65 "Microsoft YaHei",system-ui,sans-serif}main{max-width:760px;margin:7vh auto;padding:32px}header{margin-bottom:28px}.eyebrow{font-size:13px;color:#61748c}h1{font-size:30px;line-height:1.4;margin:10px 0;overflow-wrap:anywhere}p{color:#627089;margin:8px 0}.step{background:white;border:1px solid #e2e7ef;border-radius:16px;padding:24px;margin:16px 0}.step h2{font-size:19px;margin:0 0 8px}button{font:inherit;cursor:pointer;border:1px solid #d3dce9;border-radius:9px;padding:12px 18px;background:white;color:#28436b;margin-top:14px}button:focus-visible{outline:3px solid #829def;outline-offset:3px}button:disabled{opacity:.5;cursor:wait}.primary{background:#315dcc;color:white;border-color:#315dcc}.danger{color:#a34433}.foot{font-size:13px}#message{white-space:pre-wrap;background:#eaf0ff;padding:18px;border-radius:12px}#message.error{background:#fff0eb;color:#994332}.actions{display:flex;gap:12px;flex-wrap:wrap}a{color:#315dcc}@media(max-width:600px){main{margin:0;padding:20px}.step{padding:20px}h1{font-size:24px}}
+</style></head><body><main>
+<header><span class="eyebrow">账号浏览器 · 登录与保存</span><h1 id="name">正在读取账号环境…</h1><p>这个标签页就是保存入口。查看旁边的账号网页后，回到这里选择结果。</p></header>
+<div id="message" role="status" aria-live="polite">正在连接本机程序…</div>
+<section class="step"><h2>1 · 查看账号是否登录</h2><p>在网站内看到自己的头像或账号名称。如果尚未登录，请在网站完成登录。</p><button id="website" disabled>查看账号网页</button></section>
+<section class="step"><h2>2 · 选择检查结果</h2><p>确认正常后，会保存登录资料、关闭此账号窗口，再上传并核对云端。结果显示在原来的自动同步页面。</p><div class="actions"><button id="save" class="primary" disabled>登录正常，关闭并保存到云端</button><button id="problem" class="danger" disabled>登录异常，暂停交接</button></div></section>
+<p class="foot">只查看、暂不保存也可以。关闭本标签页不会确认登录或覆盖云端。</p><a href="/local/wps-sync" target="_blank" rel="noopener">查看同步结果与其他环境</a>
+</main><script>
+const query=new URLSearchParams(location.search),id=query.get('profileId');
+const generation={debugPort:Number(query.get('debugPort')),startedAt:Number(query.get('startedAt'))};
+let key='',busy=false,current=null;
+const $=id=>document.getElementById(id);
+function message(text,error=false){$('message').textContent=text;$('message').className=error?'error':''}
+function controls(){for(const name of ['website','save','problem'])$(name).disabled=busy||!key||!current?.running||!sameWindow()}
+function sameWindow(){return current?.generation?.debugPort===generation.debugPort&&current?.generation?.startedAt===generation.startedAt}
+async function refresh(){const r=await fetch('/local/wps-status',{cache:'no-store'});if(!r.ok)throw Error('无法读取同步状态');const data=await r.json();key=data.csrf;current=data.profiles?.find(p=>p.profileId===id);if(!current)throw Error('此环境不存在或已被移除');$('name').textContent=current.name;controls();if(!sameWindow())message('账号窗口已经关闭或重新打开。请从自动同步页面重新进入检查，旧页面不能直接保存。',true);else if(!busy)message('请查看账号网页，再选择下方的检查结果。不会自动判断你是否已登录。')}
+async function call(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Wps-Sync-Key':key},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw Error(data.error||'操作未完成');return data}
+async function act(work){if(busy)return;busy=true;controls();try{await work()}catch(e){message(e.message||'操作未完成，请回到同步页面查看状态。',true)}finally{busy=false;controls()}}
+$('website').onclick=()=>act(async()=>{await call('/local/wps-open-review',{profileId:id,view:'website'});message('看完账号后，点击浏览器上方“登录好了？在这里保存”标签页即可继续。')});
+$('save').onclick=()=>act(async()=>{message('正在保存并关闭账号窗口，请回到原来的自动同步页面查看最终结果。');const data=await call('/local/wps-lock',{profileId:id,confirmed:true,reviewGeneration:generation});const saved=data.profiles?.find(p=>p.profileId===id);if(!saved?.locked||saved.reviewRequired||!saved.lastSaved)throw Error('云端保存尚未确认，请查看同步页面。');message('已保存到云端，且回读核对成功。')});
+$('problem').onclick=()=>act(async()=>{await call('/local/wps-protect',{profileId:id});message('已暂停交接，本机资料和原云端版本保留。修复登录后，可再点击“登录正常，关闭并保存到云端”。')});
+refresh().catch(e=>message(e.message,true));
+</script></body></html>

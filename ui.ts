@@ -11,6 +11,8 @@
 
 import type { Launcher } from "./launcher.ts";
 import type { ProfileStore } from "./store.ts";
+import { profilePurpose, type ProfilePurpose } from './profile-purpose';
+import { SNAPSHOT_CAPTURE_WARNING } from "./session-status.ts";
 import type { AutomationHealthStatus } from "./remote-types.ts";
 import type { RemoteCoordinator } from "./remote.ts";
 import type { AppConfigStore } from "./app-config.ts";
@@ -68,6 +70,7 @@ export interface UiHealthMetadata {
 
 /** Redacted, dashboard-safe view of a profile + its live status. */
 export interface UiProfile {
+  purpose?: ProfilePurpose;
   id: string;
   name: string;
   /** Browser family. Legacy profiles without a value are Chromium. */
@@ -81,6 +84,7 @@ export interface UiProfile {
   proxyError?: string;
   timezone: string;
   cookieCount: number;
+  sessionSnapshot: import("./session-status.ts").SessionSnapshotStatus;
   seeded: boolean;
   screen: string;
   mobilePersona?: boolean;
@@ -135,6 +139,7 @@ function openResponse(
  * started — campaign-launched or dashboard-launched alike (one manager per box).
  */
 export function listUiProfiles(store: ProfileStore): UiProfile[] {
+  const temporary = new Set(store.listAgentTemporary());
   const launches = new Map(store.listLaunches().map((l) => [l.profileId, l]));
   const meta = store.listProfileMeta();
   return store.listProfiles().map((p) => {
@@ -146,10 +151,12 @@ export function listUiProfiles(store: ProfileStore): UiProfile[] {
       group: p.group,
       platform: p.platform ?? "",
       tags: p.tags ?? [],
+      purpose: profilePurpose(p, temporary.has(p.id)),
       proxy: p.proxy ? proxyHostPort(p.proxy) : null,
       ...(p.proxyError ? { proxyError: p.proxyError } : {}),
       timezone: p.timezone,
       cookieCount: p.cookies.length,
+      sessionSnapshot: store.getSessionSnapshotStatus(p.id),
       seeded: p.seeded,
       screen: `${p.screenWidth}x${p.screenHeight}`,
       has2fa: !!(p.twofa && p.twofa.trim()),
@@ -1940,6 +1947,22 @@ export async function handleUiRequest(
     return Response.json({ ok: true, profile: profileEditView(p) });
   }
 
+  // Purpose is independent of business folders. Only explicit promotion cancels disposal.
+  const purposeRoute = pathname.match(/^\/ui\/api\/profiles\/([^/]+)\/purpose$/);
+  if(purposeRoute && req.method==='POST'){
+    const rejected=rejectUntrustedJsonMutation(req);if(rejected)return rejected;
+    if(remote||options.cloudBrowser)return Response.json({ok:false,error:'请在本机账号列表设置用途'},{status:409});
+    const id=decodeURIComponent(purposeRoute[1]!);
+    if(!isSafeProfileId(id))return Response.json({ok:false,error:PROFILE_ID_ERROR},{status:400});
+    let body;try{body=await req.json();}catch{return Response.json({ok:false,error:'用途格式不正确'},{status:400});}
+    if(!body||!['formal','operator'].includes(body.purpose))return Response.json({ok:false,error:'请选择正式项目或操控专用'},{status:400});
+    const profile=store.getProfile(id);
+    if(!profile)return Response.json({ok:false,error:'账号不存在'},{status:404});
+    if(store.getLaunch(id)&&profilePurpose(profile,store.listAgentTemporary().includes(id))==='temporary')return Response.json({ok:false,error:'请先结束临时任务并关闭环境，再保留为正式项目'},{status:409});
+    store.setProfilePurpose(id,body.purpose);
+    return Response.json({ok:true});
+  }
+
   // Apply edits to one profile (Edit modal save).
   const upd = pathname.match(/^\/ui\/api\/profiles\/([^/]+)\/update$/);
   if (upd && req.method === "POST") {
@@ -2128,9 +2151,10 @@ export async function handleUiRequest(
       }
       if (action[2] === "close") {
         const launch = store.getLaunch(id);
-        await launcher.captureLocalSession(id);
+        const saved = await launcher.captureLocalSession(id);
         return (await launcher.stop(id, launch ?? undefined))
-          ? Response.json({ ok: true })
+          ? Response.json({ ok: true, sessionSnapshot: { ...store.getSessionSnapshotStatus(id), saved },
+              ...(!saved ? { warning: SNAPSHOT_CAPTURE_WARNING } : {}) })
           : Response.json({ ok: false, error: "browser teardown unconfirmed" }, { status: 500 });
       }
       const r = await launcher.clearCache(id);

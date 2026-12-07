@@ -312,7 +312,7 @@ export async function discoverRuntime(options = {}) {
       if (launched?.exitCode !== null && launched?.exitCode !== undefined) {
         throw new Error(`AliasMode desktop exited before runtime readiness with code ${launched.exitCode}`);
       }
-      if (!launched) launched = launchBackground(desktopExecutable);
+      if (!launched && options.launchIfMissing !== false) launched = launchBackground(desktopExecutable);
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
   }

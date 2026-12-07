@@ -3,16 +3,17 @@
  *
  * Two rules govern this file:
  *
- *  1. It runs in its OWN locally fulfilled secure page, never an account tab.
- *     The document is intercepted locally; no external request is sent.
- *  2. It can never fail a launch. Identity capture is bookkeeping. Every
- *     failure path here logs and returns — see recordCapture.
+ *  1. It uses a temporary loopback page, never an account tab. Actual request
+ *     headers are collected by its local receiver; no external site is used.
+ *  2. Production privacy checks fail closed; optional identity bookkeeping
+ *     remains best-effort for callers that do not request privacy enforcement.
  */
 
 import { runPlaywrightWorker, type PlaywrightWorkerOptions } from "./playwright-runtime.ts";
 import { fingerprintProbe, type FingerprintSample } from "./diagnose.ts";
 import { compareAttestation, observedFromSample, VERDICT_FIELDS } from "./fingerprint-attestation.ts";
 import type { FingerprintVerdict, ObservedFingerprint, Profile } from "./types.ts";
+import { assertPrivateSample, assertBrowserPrivacySample, PrivacyPolicyError } from "./privacy-policy.mjs";
 
 const DEFAULT_CAPTURE_TIMEOUT_MS = 15_000;
 
@@ -32,6 +33,8 @@ export async function captureFingerprint(
 }
 
 export interface RecordCaptureArgs {
+  requireBrowserPrivacy?: boolean;
+  requirePrivacy?: boolean;
   profile: Profile;
   capture: () => Promise<FingerprintSample | null>;
   save: (profileId: string, observed: ObservedFingerprint, verdict: FingerprintVerdict | null) => void;
@@ -42,7 +45,7 @@ export interface RecordCaptureArgs {
 
 /**
  * Run a capture and persist it, plus a verdict when the profile carries an
- * expectation to check against. Swallows everything: the caller is a launch.
+ * expectation to check against. Required privacy checks propagate failures.
  *
  * Returns true when a row was actually written. The launcher needs to know:
  * it guards the rest of the launch with a JSON snapshot of the profile, and
@@ -54,12 +57,17 @@ export async function recordCapture(args: RecordCaptureArgs): Promise<boolean> {
   try {
     sample = await capture();
   } catch (err) {
+    if (args.requirePrivacy || args.requireBrowserPrivacy) throw new PrivacyPolicyError("浏览器隐私检查失败，已阻止打开账号页面。");
     log(`fingerprint capture failed for ${profile.id} (continuing): ${err instanceof Error ? err.message : err}`);
     return false;
   }
+  if (args.requirePrivacy) assertPrivateSample(profile, sample);
+  if (args.requireBrowserPrivacy) assertBrowserPrivacySample(profile, sample);
   if (!sample) return false;
   const observed = observedFromSample(sample, { webrtc, capturedAt: new Date().toISOString() });
-  const expected = profile.fpExpected;
+  const expected = args.requirePrivacy
+    ? { ...profile.fpExpected, timezone: profile.timezone, language: "en-US", languages: sample.languages?.join(",") }
+    : profile.fpExpected;
   const comparable = expected && VERDICT_FIELDS.some((field) => expected[field] !== undefined && expected[field] !== "");
   const verdict = comparable ? compareAttestation(expected, observed) : null;
   if (observed.errors) log(`${profile.id}: fingerprint fields unavailable (${Object.keys(sample.errors!).join(", ")})`);

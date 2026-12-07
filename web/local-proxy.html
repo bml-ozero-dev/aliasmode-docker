@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mihomo 代理与账号绑定 · 账号浏览器</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f5f7f6; color: #1f2923; font: 14px/1.6 system-ui, "Microsoft YaHei", sans-serif; }
+  main { max-width: 980px; margin: 32px auto; padding: 0 20px 64px; }
+  a { color: #1d6b47; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  h1 { font-size: 26px; margin: 12px 0 6px; }
+  h2 { font-size: 18px; margin: 0 0 12px; }
+  p { color: #5b665f; margin: 6px 0 12px; }
+  section { background: #fff; border: 1px solid #dce3dd; border-radius: 10px; padding: 20px; margin: 16px 0; }
+  label { display: block; margin: 12px 0 6px; font-weight: 600; color: #2b352f; }
+  input, select, textarea { display: block; width: 100%; padding: 10px 12px; border: 1px solid #c3cdc5; border-radius: 6px; font: inherit; background: #fff; color: #1f2923; }
+  textarea { min-height: 110px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+  button { background: #1d6b47; color: #fff; border: 0; border-radius: 6px; padding: 9px 16px; font: inherit; cursor: pointer; }
+  button:hover:not(:disabled) { background: #175539; }
+  button:disabled { opacity: 0.5; cursor: wait; }
+  button.secondary { background: #edf2ee; color: #243129; border: 1px solid #c8d2ca; }
+  button.secondary:hover:not(:disabled) { background: #e1e9e3; }
+  button.danger { background: #b93838; }
+  button.danger:hover:not(:disabled) { background: #962b2b; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+  .status-bar { white-space: pre-wrap; background: #edf3ee; border: 1px solid #d2ded5; padding: 12px 14px; border-radius: 8px; margin-top: 14px; font-size: 13px; }
+  .status-bar.error { background: #fdf1f1; border-color: #ebc9c9; color: #9c2727; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #e6efe8; color: #1d6b47; }
+  .badge.off { background: #f3e6e6; color: #9c2727; }
+  .item-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid #e6ece7; flex-wrap: wrap; }
+  .item-row:last-child { border-bottom: 0; }
+  .item-meta { color: #5b665f; font-size: 13px; }
+  .item-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .item-controls select, .item-controls input { width: auto; min-width: 190px; padding: 6px 10px; }
+  .note { font-size: 12px; color: #67726b; }
+  details summary { cursor: pointer; font-weight: 600; color: #1d6b47; }
+</style>
+</head>
+<body>
+<main>
+  <a href="/">← 返回账号列表</a>
+  <h1>Mihomo 代理管理与账号绑定</h1>
+  <p>支持 Clash / Mihomo YAML 配置、订阅链接及主流节点链接（VLESS / VMess / Trojan / Hysteria2 / Shadowsocks / SOCKS5 / HTTP），可按账号独立绑定本地代理端口。</p>
+
+  <section>
+    <div class="row" style="justify-content:space-between">
+      <div>
+        <h2 style="margin-bottom:4px">内核运行状态</h2>
+        <div id="kernel-meta" class="item-meta">正在检测 Mihomo 内核…</div>
+      </div>
+      <span id="kernel-badge" class="badge off">检测中</span>
+    </div>
+    <div class="grid-2" style="margin-top:12px">
+      <div>
+        <label for="default-proxy">未单独绑定账号的默认代理</label>
+        <div class="row">
+          <select id="default-proxy" style="flex:1"><option value="">不覆盖（沿用账号原有代理或直连）</option></select>
+          <button id="save-default" class="secondary" type="button">保存默认</button>
+        </div>
+      </div>
+      <div>
+        <label for="sub-url">Clash / 节点订阅链接</label>
+        <div class="row">
+          <input id="sub-url" placeholder="https://example.com/sub?..." style="flex:1" autocomplete="off" spellcheck="false">
+          <button id="sync-sub" type="button">拉取并应用</button>
+        </div>
+      </div>
+    </div>
+    <div id="status" class="status-bar" role="status">仅保存在本服务器 data 目录中；绑定后新启动的账号浏览器会自动经 Mihomo 端口发出流量。</div>
+  </section>
+
+  <section>
+    <h2>导入节点链接</h2>
+    <label for="uri">节点链接（支持单条或多行，支持 ss / vmess / vless / trojan / hysteria2 / socks5 / http）</label>
+    <textarea id="uri" placeholder="粘贴 vless://...、vmess://...、trojan://...、hy2://...、ss://... 等链接（每行一条）" spellcheck="false"></textarea>
+    <div class="grid-2">
+      <div>
+        <label for="import-profile">导入后立即绑定到账号（可选）</label>
+        <select id="import-profile"><option value="">仅加入节点列表，稍后手动分配</option></select>
+      </div>
+      <div>
+        <label for="import-timezone">浏览器时区（仅绑定本机环境时可选）</label>
+        <select id="import-timezone">
+          <option value="">保留环境原有设置</option>
+          <option value="Asia/Tokyo">日本标准时间 (Asia/Tokyo)</option>
+          <option value="Asia/Singapore">新加坡时间 (Asia/Singapore)</option>
+          <option value="America/Los_Angeles">美国太平洋时间 (America/Los_Angeles)</option>
+          <option value="America/New_York">美国东部时间 (America/New_York)</option>
+          <option value="Europe/London">英国时间 (Europe/London)</option>
+          <option value="Asia/Shanghai">中国标准时间 (Asia/Shanghai)</option>
+        </select>
+      </div>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <button id="import-uri-btn" type="button">导入节点</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>账号代理绑定</h2>
+    <p class="note">为每个账号选择独立出口节点或策略组；Mihomo 会为每个已绑定账号开启独立的本地监听端口。已有运行中的浏览器在重新启动后生效；若绑定到策略组，下方切换策略组节点可即时生效。</p>
+    <div id="account-bindings">正在读取账号列表…</div>
+  </section>
+
+  <section>
+    <h2>策略组与节点状态</h2>
+    <div id="mihomo-proxies">正在读取节点信息…</div>
+  </section>
+
+  <section>
+    <details>
+      <summary>高级设置：编辑 Mihomo YAML 配置 (config.yaml)</summary>
+      <p class="note" style="margin-top:8px">保存前会自动调用 <code>mihomo -t</code> 校验配置；端口监听与控制接口由服务自动注入，不会冲突。</p>
+      <textarea id="config-yaml" style="min-height:240px" spellcheck="false"></textarea>
+      <div class="row" style="margin-top:10px">
+        <button id="save-yaml-btn" type="button">校验并保存配置</button>
+      </div>
+    </details>
+  </section>
+
+  <section id="legacy-ss-section" hidden>
+    <h2>旧版 Shadowsocks 转接节点</h2>
+    <div id="legacy-nodes"></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const RULE_TARGET = '__RULE__';
+
+function setStatus(text, isError = false) {
+  const el = $('status');
+  el.textContent = text;
+  el.className = isError ? 'status-bar error' : 'status-bar';
+}
+
+async function postJson(url, body) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw Error(data.error || ('请求失败 (' + r.status + ')'));
+  return data;
+}
+
+function collectAccounts(wpsData, localData) {
+  const map = new Map();
+  for (const p of (wpsData?.profiles || [])) {
+    map.set(p.profileId, { id: p.profileId, name: p.name || p.profileId, source: p.cloudSaved ? '云端账号' : '同步记录' });
+  }
+  for (const p of (localData?.profiles || [])) {
+    const prev = map.get(p.id);
+    map.set(p.id, { id: p.id, name: p.name || prev?.name || p.id, source: prev ? prev.source + ' · 本机' : '本机环境' });
+  }
+  return [...map.values()];
+}
+
+function populateTargetOptions(selectEl, proxies, customNodes, selectedValue, emptyLabel) {
+  selectEl.replaceChildren();
+  const empty = document.createElement('option');
+  empty.value = '';
+  empty.textContent = emptyLabel;
+  selectEl.append(empty);
+
+  const ruleOpt = document.createElement('option');
+  ruleOpt.value = RULE_TARGET;
+  ruleOpt.textContent = '按 Mihomo 规则分流 (MATCH / rules)';
+  selectEl.append(ruleOpt);
+
+  const seen = new Set();
+  const groups = (proxies || []).filter(p => Array.isArray(p.all) && p.all.length);
+  const leaves = (proxies || []).filter(p => !Array.isArray(p.all) && !['DIRECT', 'REJECT'].includes(p.name));
+
+  if (groups.length) {
+    const og = document.createElement('optgroup');
+    og.label = '策略组';
+    for (const g of groups) {
+      seen.add(g.name);
+      const o = document.createElement('option');
+      o.value = g.name;
+      o.textContent = g.name + (g.now ? ' (当前: ' + g.now + ')' : '');
+      og.append(o);
+    }
+    selectEl.append(og);
+  }
+
+  if (leaves.length || (customNodes && customNodes.length)) {
+    const on = document.createElement('optgroup');
+    on.label = '节点';
+    for (const n of leaves) {
+      if (seen.has(n.name)) continue;
+      seen.add(n.name);
+      const o = document.createElement('option');
+      o.value = n.name;
+      o.textContent = n.name + (n.type ? ' [' + n.type + ']' : '');
+      on.append(o);
+    }
+    for (const n of (customNodes || [])) {
+      if (seen.has(n.name)) continue;
+      seen.add(n.name);
+      const o = document.createElement('option');
+      o.value = n.name;
+      o.textContent = n.name + ' [' + n.type + ']';
+      on.append(o);
+    }
+    selectEl.append(on);
+  }
+
+  const direct = document.createElement('option');
+  direct.value = 'DIRECT';
+  direct.textContent = 'DIRECT (通过 Mihomo 直连)';
+  selectEl.append(direct);
+
+  selectEl.value = selectedValue || '';
+}
+
+async function refresh() {
+  const [proxyStatus, wpsData, localData] = await Promise.all([
+    fetch('/local/proxy-status', { cache: 'no-store' }).then(r => r.json()),
+    fetch('/local/wps-status', { cache: 'no-store' }).then(r => r.ok ? r.json() : { profiles: [] }).catch(() => ({ profiles: [] })),
+    fetch('/ui/api/profiles', { cache: 'no-store' }).then(r => r.ok ? r.json() : { profiles: [] }).catch(() => ({ profiles: [] })),
+  ]);
+
+  const mihomo = proxyStatus.mihomo;
+  const accounts = collectAccounts(wpsData, localData);
+  const badge = $('kernel-badge');
+  const meta = $('kernel-meta');
+
+  if (!mihomo) {
+    badge.textContent = '未启用';
+    badge.className = 'badge off';
+    meta.textContent = '当前服务未挂载 Mihomo 模块。';
+  } else if (!mihomo.available) {
+    badge.textContent = '缺少内核';
+    badge.className = 'badge off';
+    meta.textContent = mihomo.error || '未检测到 mihomo 可执行文件（Docker 部署会自动安装）。';
+  } else if (mihomo.running) {
+    badge.textContent = '运行中';
+    badge.className = 'badge';
+    meta.textContent = (mihomo.version || 'Mihomo') + ' · 已加载 ' + (mihomo.proxies || []).length + ' 项 · 已绑定 ' + (mihomo.bindings || []).length + ' 个账号';
+  } else {
+    badge.textContent = '已停止';
+    badge.className = 'badge off';
+    meta.textContent = mihomo.error || 'Mihomo 内核未运行';
+  }
+
+  if (mihomo) {
+    if (!$('sub-url').matches(':focus')) $('sub-url').value = mihomo.subscriptionUrl || '';
+    if (!$('config-yaml').matches(':focus')) $('config-yaml').value = mihomo.configYaml || '';
+    populateTargetOptions($('default-proxy'), mihomo.proxies, mihomo.customNodes, mihomo.defaultProxy || '', '不覆盖（沿用账号原有代理或直连）');
+  }
+
+  const importSelect = $('import-profile');
+  const prevImport = importSelect.value;
+  importSelect.replaceChildren();
+  const baseOpt = document.createElement('option');
+  baseOpt.value = '';
+  baseOpt.textContent = '仅加入节点列表，稍后手动分配';
+  importSelect.append(baseOpt);
+  for (const acc of accounts) {
+    const o = document.createElement('option');
+    o.value = acc.id;
+    o.textContent = acc.name + ' (' + acc.id + ')';
+    importSelect.append(o);
+  }
+  importSelect.value = prevImport;
+
+  const bindRoot = $('account-bindings');
+  bindRoot.replaceChildren();
+  const bindingMap = new Map((mihomo?.bindings || []).map(b => [b.profileId, b]));
+  if (!accounts.length) {
+    const empty = document.createElement('p');
+    empty.className = 'note';
+    empty.textContent = '暂无可用账号。完成云端同步或创建本机环境后可在此绑定代理。';
+    bindRoot.append(empty);
+  } else {
+    for (const acc of accounts) {
+      const binding = bindingMap.get(acc.id);
+      const row = document.createElement('div');
+      row.className = 'item-row';
+
+      const info = document.createElement('div');
+      const title = document.createElement('strong');
+      title.textContent = acc.name;
+      const metaLine = document.createElement('div');
+      metaLine.className = 'item-meta';
+      metaLine.textContent = acc.id + ' · ' + acc.source + (binding ? (' · 本地端口 127.0.0.1:' + binding.localPort) : ' · 未单独绑定');
+      info.append(title, metaLine);
+
+      const controls = document.createElement('div');
+      controls.className = 'item-controls';
+      const sel = document.createElement('select');
+      populateTargetOptions(sel, mihomo?.proxies, mihomo?.customNodes, binding?.target || '', '不绑定（使用默认设置）');
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.textContent = '应用';
+      saveBtn.onclick = async () => {
+        saveBtn.disabled = true;
+        try {
+          setStatus('正在更新账号 ' + acc.name + ' 的代理绑定…');
+          await postJson('/local/mihomo-bind', { profileId: acc.id, target: sel.value });
+          setStatus(sel.value ? ('已将 ' + acc.name + ' 绑定到 ' + sel.value) : ('已解除 ' + acc.name + ' 的 Mihomo 绑定'));
+          await refresh();
+        } catch (err) {
+          setStatus(err.message, true);
+        } finally {
+          saveBtn.disabled = false;
+        }
+      };
+      controls.append(sel, saveBtn);
+      row.append(info, controls);
+      bindRoot.append(row);
+    }
+  }
+
+  const proxiesRoot = $('mihomo-proxies');
+  proxiesRoot.replaceChildren();
+  const customByName = new Map((mihomo?.customNodes || []).map(n => [n.name, n]));
+  const proxies = mihomo?.proxies || [];
+  if (!proxies.length && !(mihomo?.customNodes || []).length) {
+    const empty = document.createElement('p');
+    empty.className = 'note';
+    empty.textContent = '尚未配置代理节点。请在上方导入订阅链接或粘贴节点链接。';
+    proxiesRoot.append(empty);
+  } else {
+    for (const p of proxies) {
+      if (p.name === 'DIRECT') continue;
+      const row = document.createElement('div');
+      row.className = 'item-row';
+
+      const info = document.createElement('div');
+      const nameEl = document.createElement('strong');
+      nameEl.textContent = p.name;
+      const detail = document.createElement('div');
+      detail.className = 'item-meta';
+      detail.textContent = '类型: ' + p.type + (p.now ? (' · 当前选中: ' + p.now) : '') + (typeof p.delay === 'number' && p.delay > 0 ? (' · 延迟: ' + p.delay + ' ms') : '');
+      info.append(nameEl, detail);
+
+      const controls = document.createElement('div');
+      controls.className = 'item-controls';
+      if (Array.isArray(p.all) && p.all.length && p.type === 'Selector') {
+        const groupSel = document.createElement('select');
+        for (const candidate of p.all) {
+          const o = document.createElement('option');
+          o.value = candidate;
+          o.textContent = candidate;
+          groupSel.append(o);
+        }
+        groupSel.value = p.now || p.all[0];
+        groupSel.onchange = async () => {
+          groupSel.disabled = true;
+          try {
+            await postJson('/local/mihomo-select', { group: p.name, name: groupSel.value });
+            setStatus('已切换策略组 [' + p.name + '] 到: ' + groupSel.value);
+            await refresh();
+          } catch (err) {
+            setStatus(err.message, true);
+          } finally {
+            groupSel.disabled = false;
+          }
+        };
+        controls.append(groupSel);
+      }
+
+      const delayBtn = document.createElement('button');
+      delayBtn.type = 'button';
+      delayBtn.className = 'secondary';
+      delayBtn.textContent = '测速';
+      delayBtn.onclick = async () => {
+        delayBtn.disabled = true;
+        delayBtn.textContent = '测速中…';
+        try {
+          const res = await postJson('/local/mihomo-delay', { name: p.name });
+          setStatus('节点 [' + p.name + '] 延迟: ' + res.delay + ' ms');
+          await refresh();
+        } catch (err) {
+          setStatus('节点 [' + p.name + '] 测速失败: ' + err.message, true);
+        } finally {
+          delayBtn.disabled = false;
+          delayBtn.textContent = '测速';
+        }
+      };
+      controls.append(delayBtn);
+
+      const custom = customByName.get(p.name);
+      if (custom) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'danger';
+        delBtn.textContent = '删除';
+        delBtn.onclick = async () => {
+          delBtn.disabled = true;
+          try {
+            await postJson('/local/mihomo-delete-node', { id: custom.id });
+            setStatus('已删除导入节点: ' + custom.name);
+            await refresh();
+          } catch (err) {
+            setStatus(err.message, true);
+          } finally {
+            delBtn.disabled = false;
+          }
+        };
+        controls.append(delBtn);
+      }
+
+      row.append(info, controls);
+      proxiesRoot.append(row);
+    }
+  }
+
+  const legacyNodes = proxyStatus.nodes || [];
+  if (legacyNodes.length) {
+    $('legacy-ss-section').hidden = false;
+    $('legacy-nodes').replaceChildren();
+    for (const n of legacyNodes) {
+      const row = document.createElement('div');
+      row.className = 'item-row';
+      row.textContent = n.name + ' · 本机端口 ' + n.port + ' · ' + (n.running ? '转接运行中' : '转接已停止');
+      $('legacy-nodes').append(row);
+    }
+  } else {
+    $('legacy-ss-section').hidden = true;
+  }
+}
+
+$('save-default').onclick = async () => {
+  const btn = $('save-default');
+  btn.disabled = true;
+  try {
+    const target = $('default-proxy').value;
+    await postJson('/local/mihomo-default', { target });
+    setStatus(target ? ('已设置默认 Mihomo 代理: ' + target) : '已取消默认 Mihomo 代理覆盖');
+    await refresh();
+  } catch (err) {
+    setStatus(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('sync-sub').onclick = async () => {
+  const url = $('sub-url').value.trim();
+  if (!url) { setStatus('请先填写订阅链接', true); return; }
+  const btn = $('sync-sub');
+  btn.disabled = true;
+  setStatus('正在拉取订阅并校验 Mihomo 配置…');
+  try {
+    const res = await postJson('/local/mihomo-subscription', { url });
+    setStatus(res.mode === 'yaml' ? '已同步 Clash YAML 订阅并重载 Mihomo 内核' : ('已导入 ' + res.count + ' 个订阅节点并重载 Mihomo 内核'));
+    await refresh();
+  } catch (err) {
+    setStatus(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('import-uri-btn').onclick = async () => {
+  const uri = $('uri').value.trim();
+  if (!uri) { setStatus('请先粘贴至少一条节点链接', true); return; }
+  const btn = $('import-uri-btn');
+  btn.disabled = true;
+  setStatus('正在解析并写入 Mihomo 配置…');
+  try {
+    const res = await postJson('/local/mihomo-import-uri', {
+      uri,
+      profileId: $('import-profile').value,
+      timezone: $('import-timezone').value,
+    });
+    $('uri').value = '';
+    const msg = '已导入 ' + (res.added?.length || 0) + ' 个节点' + (res.binding ? ('，并绑定到本地端口 127.0.0.1:' + res.binding.localPort) : '');
+    setStatus(msg);
+    await refresh();
+  } catch (err) {
+    setStatus(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('save-yaml-btn').onclick = async () => {
+  const btn = $('save-yaml-btn');
+  btn.disabled = true;
+  setStatus('正在使用 mihomo -t 校验并应用配置…');
+  try {
+    await postJson('/local/mihomo-config', { yaml: $('config-yaml').value });
+    setStatus('Mihomo YAML 配置校验通过并已生效');
+    await refresh();
+  } catch (err) {
+    setStatus(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+refresh().catch(err => setStatus('读取代理状态失败: ' + err.message, true));
+</script>
+</body>
+</html>

@@ -35,6 +35,19 @@ export interface FingerprintSample {
   language?: string;
   languages?: string[];
   timezone?: string;
+  geolocationPermission?: string;
+  networkPermissions?: Record<string, string>;
+  mediaPermissions?: Record<string, string>;
+  contextConsistency?: { status: string; differences: string[] };
+  localNetworkBoundary?: {
+    status: string;
+    receiverVerified: boolean;
+    targets: Array<{ kind: string; outcome: string; receiverRequests: number; reason: string }>;
+  };
+  acceptLanguage?: string;
+  requestLanguages?: Record<string, string>;
+  webRtcBoundary?: { status: string; candidateTypes: string[]; receiverVerified: boolean; directUdpPackets: number };
+  clockSamples?: Array<{ epoch: number; offset: number; parts: number[]; dateString: string; localString: string }>;
   hardwareConcurrency?: number;
   deviceMemory?: number;
   screen?: { width: number; height: number; availWidth: number; availHeight: number; colorDepth: number; dpr: number };
@@ -77,8 +90,9 @@ export interface DiagnoseReport {
 export interface Analysis {
   total: number;
   okCount: number;
-  proxy: { ok: string[]; bypassed: string[]; matchesConfiguredHost: string[]; noEgress: string[]; inconclusive: string[] };
+  proxy: { ok: string[]; bypassed: string[]; matchesConfiguredHost: string[]; noEgress: string[]; inconclusive: string[]; direct: string[] };
   webrtcLeaks: string[];
+  webrtcUnconfirmed: string[];
   fingerprintCollisions: { canvas: Collision[]; audio: Collision[]; webgl: Collision[] };
   uaInconsistencies: { profileId: string; reason: string }[];
   unstableFingerprints: string[];
@@ -120,8 +134,9 @@ export function analyze(profiles: ProfileReport[], baselineRealIp?: string): Ana
   const a: Analysis = {
     total: profiles.length,
     okCount: profiles.filter((p) => p.ok).length,
-    proxy: { ok: [], bypassed: [], matchesConfiguredHost: [], noEgress: [], inconclusive: [] },
+    proxy: { ok: [], bypassed: [], matchesConfiguredHost: [], noEgress: [], inconclusive: [], direct: [] },
     webrtcLeaks: [],
+    webrtcUnconfirmed: [],
     fingerprintCollisions: { canvas: [], audio: [], webgl: [] },
     uaInconsistencies: [],
     unstableFingerprints: [],
@@ -133,7 +148,9 @@ export function analyze(profiles: ProfileReport[], baselineRealIp?: string): Ana
   for (const p of profiles) {
     // Proxy: the critical check is bypass (browser egress == this machine's IP).
     const egressIp = p.egress?.ip;
-    if (!egressIp) {
+    if (!p.proxyConfigured) {
+      a.proxy.direct.push(p.profileId);
+    } else if (!egressIp) {
       a.proxy.noEgress.push(p.profileId);
     } else if (!baselineRealIp) {
       // Without the real-IP baseline we cannot prove the proxy isn't bypassed —
@@ -148,6 +165,7 @@ export function analyze(profiles: ProfileReport[], baselineRealIp?: string): Ana
 
     // WebRTC: any candidate equal to the real IP is a leak.
     if (baselineRealIp && p.webrtcIps?.includes(baselineRealIp)) a.webrtcLeaks.push(p.profileId);
+    if (!baselineRealIp || !Array.isArray(p.webrtcIps)) a.webrtcUnconfirmed.push(p.profileId);
 
     // UA vs UA-CH consistency.
     const fp = p.fingerprint;
@@ -183,7 +201,7 @@ export function analyze(profiles: ProfileReport[], baselineRealIp?: string): Ana
     }
   }
 
-  // Cross-profile uniqueness (noise-based surfaces should differ per seed).
+  // Similar native output is an observation, not proof of a leak or shared state.
   a.fingerprintCollisions.canvas = dupes(profiles.map((p) => ({ profileId: p.profileId, value: p.fingerprint?.canvasHash })));
   a.fingerprintCollisions.audio = dupes(profiles.map((p) => ({ profileId: p.profileId, value: p.fingerprint?.audioHash })));
   a.fingerprintCollisions.webgl = dupes(
@@ -196,11 +214,13 @@ export function analyze(profiles: ProfileReport[], baselineRealIp?: string): Ana
   if (a.proxy.bypassed.length) v.push(`❌ PROXY BYPASSED on ${a.proxy.bypassed.length} profile(s): ${a.proxy.bypassed.join(", ")} — egress equals this machine's IP`);
   else if (a.proxy.inconclusive.length) v.push(`⚠️  proxy bypass could NOT be checked for ${a.proxy.inconclusive.length} profile(s) — this machine's real-IP baseline was unavailable; rerun with the baseline before trusting the proxy`);
   else if (a.proxy.noEgress.length) v.push(`⚠️  no egress IP captured for ${a.proxy.noEgress.length} profile(s) — cannot confirm proxy`);
-  else v.push(`✅ proxy in use on all ${a.proxy.ok.length} profile(s) (no bypass to host IP)`);
+  else if (a.proxy.ok.length) v.push(`✅ proxy in use on all ${a.proxy.ok.length} profile(s) (no bypass to host IP)`);
+  if (a.proxy.direct.length) v.push(`ℹ️ ${a.proxy.direct.length} 个环境使用配置允许的直连，不判为代理绕过`);
   if (a.webrtcLeaks.length) v.push(`❌ WebRTC leaks real IP on: ${a.webrtcLeaks.join(", ")}`);
-  else v.push(`✅ no WebRTC real-IP leak detected`);
-  if (a.fingerprintCollisions.canvas.length) v.push(`❌ canvas fingerprint COLLISION across profiles: ${a.fingerprintCollisions.canvas.map((c) => c.profiles.join("+")).join("; ")}`);
-  else v.push(`✅ canvas fingerprints unique across profiles`);
+  else if (a.webrtcUnconfirmed.length) v.push(`⚠️ ${a.webrtcUnconfirmed.length} 个环境的实时通信地址检查未确认`);
+  else if (profiles.length) v.push(`ℹ️ 已采集的实时通信候选地址未匹配本机出口；不代表所有连接渠道均无泄漏`);
+  if (a.fingerprintCollisions.canvas.length) v.push(`ℹ️ 部分环境画布结果相同；原生绘图下不能据此判定隔离失败`);
+  else v.push(`ℹ️ 已采集样本中未观察到重复画布结果；不代表无法关联`);
   if (a.unstableFingerprints.length) v.push(`❌ fingerprint changed across relaunch on: ${a.unstableFingerprints.join(", ")}`);
   if (a.uaInconsistencies.length) v.push(`⚠️  UA/UA-CH mismatch on ${a.uaInconsistencies.length} profile(s)`);
   const screensCompared = profiles.filter((p) => p.fingerprint?.screen && p.screenConfigured).length;
@@ -217,6 +237,18 @@ export function analyze(profiles: ProfileReport[], baselineRealIp?: string): Ana
 
 export async function fingerprintProbe(): Promise<FingerprintSample> {
   const out: FingerprintSample = { errors: {} };
+  try { out.geolocationPermission = (await navigator.permissions.query({ name: "geolocation" })).state; }
+  catch { out.geolocationPermission = "unknown"; }
+  out.networkPermissions = {};
+  for (const name of ["local-network", "loopback-network"]) {
+    try { out.networkPermissions[name] = (await navigator.permissions.query({ name: name as PermissionName })).state; }
+    catch { out.networkPermissions[name] = "unknown"; }
+  }
+  out.mediaPermissions = {};
+  for (const name of ["camera", "microphone"]) {
+    try { out.mediaPermissions[name] = (await navigator.permissions.query({ name: name as PermissionName })).state; }
+    catch { out.mediaPermissions[name] = "unknown"; }
+  }
   const err = (k: string, e: unknown) => {
     out.errors![k] = e instanceof Error ? e.message : String(e);
   };
@@ -228,6 +260,12 @@ export async function fingerprintProbe(): Promise<FingerprintSample> {
     out.hardwareConcurrency = navigator.hardwareConcurrency;
     out.deviceMemory = (navigator as any).deviceMemory;
     out.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    out.clockSamples = [Date.UTC(2026, 0, 15, 12, 34, 56), Date.UTC(2026, 6, 15, 12, 34, 56)].map(epoch => {
+      const date = new Date(epoch);
+      return { epoch, offset: date.getTimezoneOffset(),
+        parts: [date.getFullYear(), date.getMonth() + 1, date.getDate(), date.getHours(), date.getMinutes(), date.getSeconds()],
+        dateString: date.toString(), localString: date.toLocaleString("en-US", { hourCycle: "h23" }) };
+    });
     out.screen = {
       width: screen.width,
       height: screen.height,

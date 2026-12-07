@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { connectOfficial, nonClosingContext } from "./agent/playwright-proxy.mjs";
+import { firefoxPrivacyConfig, firefoxPrivacyPrefs } from "./privacy-policy.mjs";
 import { MAX_BYTES, VERSION, operatePersistentContext } from "./playwright-worker.mjs";
 
 const ROOT = fileURLToPath(new URL(".", import.meta.url));
@@ -61,7 +62,7 @@ function cleanCamouConfig(config) {
   for (const key of Object.keys(process.env)) {
     if (/^CAMOU_CONFIG(?:_\d+)?$/i.test(key)) delete process.env[key];
   }
-  const serialized = JSON.stringify(config);
+  const serialized = JSON.stringify(firefoxPrivacyConfig(config));
   for (let offset = 0; offset < serialized.length; offset += 2047) {
     process.env[`CAMOU_CONFIG_${Math.floor(offset / 2047) + 1}`] = serialized.slice(offset, offset + 2047);
   }
@@ -169,6 +170,7 @@ export function firefoxLaunchOptions(input) {
       firefoxUserPrefs: { "media.peerconnection.ice.default_address_only": true },
     }),
     ...(input.headless === undefined ? {} : { headless: input.headless }),
+    firefoxUserPrefs: firefoxPrivacyPrefs(),
     ...(input.args ? { args: input.args } : {}),
   };
 }

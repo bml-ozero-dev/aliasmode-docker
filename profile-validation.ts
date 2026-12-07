@@ -27,8 +27,12 @@ function assertCookie(value: unknown, index: number): asserts value is CookieRec
   for (const field of ["name", "value", "domain", "path"] as const) {
     if (typeof cookie[field] !== "string") throw new Error(`profile cookie ${index} ${field} must be a string`);
   }
-  if (!cookie.name || !cookie.domain || !cookie.path) {
-    throw new Error(`profile cookie ${index} requires non-empty name, domain, and path`);
+  // Chromium can store nameless cookies. Keep their empty string verbatim.
+  if (!cookie.domain || !cookie.path) {
+    throw new Error(`profile cookie ${index} requires non-empty domain and path`);
+  }
+  if (!cookie.name && !cookie.value) {
+    throw new Error(`profile cookie ${index} requires a non-empty name or value`);
   }
   for (const field of ["httpOnly", "secure"] as const) {
     if (cookie[field] !== undefined && typeof cookie[field] !== "boolean") {

@@ -9,6 +9,14 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { discoverRuntime } from "./runtime-client.mjs";
 import { PlaywrightToolProxy } from "./playwright-proxy.mjs";
+import { AgentBrowserToolProxy } from "./agent-browser-proxy.mjs";
+import { ClaudeTasks, CLAUDE_TOOLS } from "./claude-tasks.mjs";
+import { ClaudePageDriver } from "./claude-page.mjs";
+import { keepBrowserWithManager } from "./browser-ownership.mjs";
+import { FileUploads, UPLOAD_TOOL } from "./file-upload.mjs";
+import { AmazonBackgroundRead, AMAZON_BACKGROUND_READ_TOOL } from "./amazon-background-read.mjs";
+import { AmazonBackgroundContinue, AMAZON_BACKGROUND_CONTINUE_TOOLS } from "./amazon-background-continue.mjs";
+import {TemporaryTasks, TEMPORARY_TOOLS} from './temporary-tasks.mjs';
 
 const VERSION = process.env.ALIASMODE_APP_VERSION || "0.1.0-beta.32";
 const EMPTY_SCHEMA = { type: "object", properties: {}, additionalProperties: false };
@@ -276,8 +284,29 @@ function profileInput(args) {
 export async function createAliasModeMcp(options = {}) {
   const playwright = options.playwright ?? new PlaywrightToolProxy(VERSION);
   await playwright.initialize();
-  const discovered = options.discovered ?? await discoverRuntime(options.runtime);
-  const runtime = discovered.client;
+  const primary = options.agentBrowser ?? new AgentBrowserToolProxy();
+  await primary.initialize();
+  diagnose(`primary initialized tools=${primary.listTools().length}`);
+  const discover = options.discover ?? discoverRuntime;
+  const discovered = options.discovered ?? await discover(options.runtime);
+  let runtime = discovered.client;
+  const temporary = options.temporaryTasks ?? new TemporaryTasks({runtime:()=>runtime,
+    root:join(dirname(process.env.ALIASMODE_RUNTIME_DESCRIPTOR || '/data/account-browser/agent-runtime.json'),'temporary-tasks')});
+  const uploads = options.fileUploads ?? new FileUploads({
+    status: profileId => runtime.call("browser.status", { profileId }),
+  });
+  const backgroundRead = options.backgroundRead ?? new AmazonBackgroundRead({
+    status: profileId => runtime.call("browser.status", { profileId }),
+  });
+  const backgroundContinue = options.backgroundContinue ?? new AmazonBackgroundContinue({
+    status: profileId => runtime.call("browser.status", { profileId }),
+  });
+  const claude = options.claudeTasks ?? new ClaudeTasks({
+    requireOwnerChat:true,
+    retirementIntervalMs:30000,
+    driver: new ClaudePageDriver(profileId => runtime.call("browser.status", { profileId }), undefined,
+      async args => keepBrowserWithManager(runtime,await runtime.call("browser.open", args))),
+  });
   const server = new Server(
     { name: "aliasmode", version: VERSION },
     { capabilities: { tools: {} } },
@@ -287,17 +316,52 @@ export async function createAliasModeMcp(options = {}) {
   let selectedFirefoxTools = [];
   const ownedProfileIds = new Set();
   let closing;
+  let reconnecting;
+
+  const ensureRuntime = async () => {
+    if (closing) throw new Error("AliasMode adapter is shutting down");
+    if (!runtime.closed) return;
+    if (!reconnecting) {
+      reconnecting = (async () => {
+        // A new runtime connection does not inherit selection or ownership.
+        selectedProfileId = undefined;
+        selectedEngine = undefined;
+        selectedFirefoxTools = [];
+        ownedProfileIds.clear();
+        await primary.detachAll();
+        await playwright.detach();
+        const next = await discover({
+          ...options.runtime,
+          waitMs: Math.min(options.runtime?.waitMs ?? 10_000, 10_000),
+          launchIfMissing: false,
+        });
+        if (closing) {
+          next.client.close();
+          throw new Error("AliasMode adapter is shutting down");
+        }
+        runtime = next.client;
+      })().finally(() => { reconnecting = undefined; });
+    }
+    await reconnecting;
+  };
 
   const selectedTools = () => selectedEngine === "firefox" ? selectedFirefoxTools : playwright.listTools();
 
   const selectBrowser = async (profileId, knownStatus) => {
+    const next = (playwright._selectionTail ?? Promise.resolve()).catch(() => {}).then(async () => {
     const status = knownStatus ?? await runtime.call("browser.status", { profileId });
     if (!status.running) throw new Error("open this AliasMode profile before selecting it");
+    // Status is checked every time; a browser restart gets a new endpoint.
+    if (selectedProfileId === profileId && selectedEngine === "chromium" &&
+        status.engine !== "firefox" && status.ws &&
+        await (playwright.isHealthy?.(status.ws) ?? playwright.isAttached?.(status.ws))) {
+      return { profileId, selected: true, running: true, port: status.port, headless: status.headless };
+    }
     const wasChromium = selectedEngine === "chromium";
+    if (wasChromium) await playwright.detach();
     selectedProfileId = undefined;
     selectedEngine = undefined;
     selectedFirefoxTools = [];
-    if (wasChromium) await playwright.detach();
     if (status.engine === "firefox") {
       const result = await runtime.call("firefox.tools.list", { profileId });
       selectedFirefoxTools = firefoxTools(result.tools ?? []);
@@ -316,6 +380,9 @@ export async function createAliasModeMcp(options = {}) {
       port: status.port,
       headless: status.headless,
     };
+    });
+    playwright._selectionTail = next;
+    return next;
   };
 
   const closeBrowser = async (profileId) => {
@@ -323,9 +390,25 @@ export async function createAliasModeMcp(options = {}) {
     if (!target) throw new Error("select an open AliasMode browser first");
     const selected = target === selectedProfileId;
     const engine = selectedEngine;
-    if (selected) await playwright.detach();
+    // Capture the lifecycle identity before controller cleanup. A wedged page
+    // can also wedge a controller's detach; it must not prevent an explicit
+    // close from reaching the owner, which checks this exact generation.
+    const before = await runtime.call("browser.status", { profileId: target });
+    let controllerCleanupFailed = false;
+    try { await primary.detach(target); } catch { controllerCleanupFailed = true; }
+    if (selected) {
+      try { await playwright.detach(); } catch { controllerCleanupFailed = true; }
+    }
+    if (controllerCleanupFailed && before.running && !before.ws && before.engine !== "firefox") {
+      throw new Error("浏览器身份无法确认，未执行恢复关闭");
+    }
     try {
-      const result = await runtime.call("browser.close", { profileId: target });
+      const result = await runtime.call("browser.close", {
+        profileId: target,
+        ...(before.ws ? { expectedEndpoint: before.ws } : {}),
+      });
+      if (result.closed !== true) throw new Error("浏览器关闭未确认，保留连接记录");
+      primary.forgetClosed?.(target, before.ws);
       ownedProfileIds.delete(target);
       if (selected) {
         selectedProfileId = undefined;
@@ -345,14 +428,40 @@ export async function createAliasModeMcp(options = {}) {
     }
   };
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [...ALIAS_TOOLS, ...selectedTools()],
-  }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    await ensureRuntime();
+    return { tools: [...ALIAS_TOOLS, ...TEMPORARY_TOOLS, UPLOAD_TOOL, AMAZON_BACKGROUND_READ_TOOL, ...AMAZON_BACKGROUND_CONTINUE_TOOLS, ...CLAUDE_TOOLS, ...primary.listTools(), ...selectedTools().map(tool => ({
+      ...tool, description: `兼容补充工具；支持的普通网页操作优先使用带明确账号编号的主控制工具。${tool.description ?? ""}`,
+    }))] };
+  });
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const name = request.params.name;
     const args = request.params.arguments ?? {};
     try {
+      // Reconnect before dispatch only. Never replay a request that may have run.
+      await ensureRuntime();
+      if(TEMPORARY_TOOLS.some(tool=>tool.name===name))return toolResult(await temporary[name.slice('temporary_task_'.length)](args));
+      if (name === AMAZON_BACKGROUND_READ_TOOL.name) {
+        return toolResult(await backgroundRead.read(args));
+      }
+      if (name === 'aliasmode_amazon_continue_once') return toolResult(await backgroundContinue.start(args));
+      if (name === 'aliasmode_amazon_continue_read') return toolResult(await backgroundContinue.read(args));
+      if (name === 'aliasmode_amazon_continue_diagnose') return toolResult(await backgroundContinue.diagnose(args));
+      if (name === 'aliasmode_amazon_refresh_bound') return toolResult(await backgroundContinue.refresh(args));
+      if (name === 'aliasmode_amazon_continue_inspect') return toolResult(await backgroundContinue.inspect(args));
+      if (name === UPLOAD_TOOL.name) {
+        return toolResult(await uploads.upload(args));
+      }
+      if (CLAUDE_TOOLS.some(tool => tool.name === name)) {
+        const action = name.slice("claude_task_".length);
+        return toolResult(await claude[action](args, { signal: extra.signal }));
+      }
+      if (primary.hasTool(name)) {
+        if (typeof args.profileId !== "string" || !args.profileId.trim()) throw new Error("必须明确指定账号环境");
+        const status = await runtime.call("browser.status", { profileId: args.profileId });
+        return await primary.callTool(name, args, status);
+      }
       if (name === "aliasmode_profiles_list") {
         return toolResult(await runtime.call("profiles.list"));
       }
@@ -369,11 +478,11 @@ export async function createAliasModeMcp(options = {}) {
         return toolResult(await runtime.call("profiles.delete", { profileId: args.profileId }));
       }
       if (name === "aliasmode_browser_open") {
-        const opened = await runtime.call("browser.open", {
+        const opened = await keepBrowserWithManager(runtime,await runtime.call("browser.open", {
           profileId: args.profileId,
           ...(args.headless !== undefined ? { headless: args.headless } : {}),
           ...(args.startupUrls ? { startupUrls: args.startupUrls } : {}),
-        });
+        }));
         if (opened.ownedByConnection) ownedProfileIds.add(args.profileId);
         if (args.select !== false) {
           try {
@@ -399,6 +508,7 @@ export async function createAliasModeMcp(options = {}) {
             : { port: opened.port }),
           headless: opened.headless,
           alreadyOpen: opened.alreadyOpen,
+          ...(opened.pageIdle ? {pageIdle:opened.pageIdle} : {}),
           selected: args.select !== false,
         }));
       }
@@ -436,8 +546,13 @@ export async function createAliasModeMcp(options = {}) {
     if (closing) return closing;
     closing = (async () => {
       diagnose("close started");
+      await temporary.disconnect();
+      await claude.close?.();
+      await backgroundContinue.close();
+      await primary.close();
       await playwright.detach();
       diagnose("playwright detached");
+      await reconnecting?.catch(() => {});
       for (const profileId of [...ownedProfileIds]) {
         diagnose("owned browser close started");
         const closed = await runtime.call("browser.close", { profileId })

@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>自动同步 · 本地账号浏览器</title>
+<style>
+:root{color-scheme:light;--ink:#202c40;--muted:#687489;--line:#e6eaf1;--blue:#315edb;--pale:#eef3ff;--green:#26705c;--amber:#966420}
+*{box-sizing:border-box}body{margin:0;background:#f5f7fb;color:var(--ink);font:14px/1.6 "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif}button,input,select{font:inherit}button,a,input,summary{ -webkit-tap-highlight-color:transparent}a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}button{cursor:pointer}button:disabled{cursor:wait;opacity:.55}button,a,summary,input{outline-offset:4px}button:focus-visible,a:focus-visible,summary:focus-visible,input:focus-visible{outline:2px solid var(--blue)}[hidden]{display:none!important}h1,h2,h3,p{margin:0}h1{font-size:34px;line-height:1.35;letter-spacing:-1px}h2{font-size:18px}h3{font-size:15px}small,.muted{color:var(--muted)}small{font-size:12px}.topbar{height:68px;background:#fff;border-bottom:1px solid var(--line)}.top-inner{height:100%;max-width:1240px;padding:0 32px;margin:auto;display:flex;align-items:center;justify-content:space-between;gap:20px}.brand{display:flex;align-items:center;gap:11px;font-size:15px;font-weight:650;color:var(--ink)}.brand-mark{height:30px;width:30px;border-radius:9px;background:var(--ink);display:grid;place-items:center;color:white}.brand-mark svg{width:20px;height:20px}.top-link{font-size:13px;color:var(--muted)}main{max-width:1240px;margin:auto;padding:38px 32px 48px}.page-head{display:flex;align-items:center;justify-content:space-between;gap:24px;margin-bottom:26px}.eyebrow{color:var(--muted);font-size:12px;letter-spacing:2px;margin-bottom:8px}.intro{color:var(--muted);margin-top:10px;font-size:14px}.head-actions{display:flex;gap:10px;flex-shrink:0}.button{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:10px 16px;min-height:40px;border:1px solid var(--line);border-radius:8px;background:white;color:var(--ink);font-weight:600;line-height:1.4;transition:background .15s,border-color .15s,transform .15s}.button:hover{background:#f1f4fa;text-decoration:none;border-color:#c5d0e4}.button:active{transform:translateY(1px)}.primary{background:var(--blue);border-color:var(--blue);color:white}.primary:hover{background:#264ec0;border-color:#264ec0}.button svg{width:16px;height:16px;flex-shrink:0}.quiet{background:transparent}.connection-strip{background:#fff;border:1px solid var(--line);border-radius:12px;display:flex;align-items:center;justify-content:space-between;gap:24px;padding:18px 22px}.connection-main{display:flex;align-items:center;gap:14px;min-width:0}.cloud-icon{width:42px;height:42px;border-radius:10px;background:var(--pale);color:var(--blue);display:grid;place-items:center;flex-shrink:0}.cloud-icon svg{width:24px;height:24px}.connection-title{display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-weight:650}.badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:1.5;padding:4px 9px;border-radius:5px;font-weight:600;white-space:nowrap}.badge:before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}.good{color:var(--green);background:#edf6f2}.wait{color:var(--amber);background:#fff5e7}.info{color:#4165ab;background:#edf2fc}.error{color:#ad4c42;background:#fcefeb}.neutral{color:var(--muted);background:#f0f2f6}.connection-note{font-size:12px;color:var(--muted);margin-top:3px;overflow-wrap:anywhere}.connection-side{text-align:right;flex-shrink:0;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}.connection-side strong{display:block;color:var(--ink);font-size:13px;font-weight:550}.steps{display:flex;align-items:center;gap:26px;margin:20px 0 30px;padding:0 4px;flex-wrap:wrap}.step{display:flex;align-items:center;gap:9px;font-size:12px;color:var(--muted)}.step b{width:22px;height:22px;background:#e8edf6;border-radius:50%;display:grid;place-items:center;color:#5d6c85;font-size:11px;font-variant-numeric:tabular-nums}.step em{font-style:normal;color:var(--ink);font-weight:550}.step-arrow{color:#c3cbd9}.workspace{background:white;border:1px solid var(--line);border-radius:12px;overflow:hidden}.workspace-heading{padding:24px 24px 0;display:flex;justify-content:space-between;align-items:center;gap:16px}.heading-line{display:flex;align-items:baseline;gap:12px}.count{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}.toolbar{padding:18px 24px 0;display:flex;align-items:center;justify-content:space-between;gap:16px;border-bottom:1px solid var(--line)}.filters{display:flex;gap:22px;align-self:stretch}.filter{border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);padding:9px 0 14px;font-size:13px;white-space:nowrap}.filter[aria-pressed=true]{color:var(--blue);border-color:var(--blue);font-weight:650}.filter span{font-size:11px;margin-left:5px;background:#f0f3f9;padding:2px 5px;border-radius:4px}.search{display:flex;align-items:center;gap:8px;max-width:270px;width:100%;margin-bottom:10px;background:#f7f9fc;border:1px solid var(--line);border-radius:7px;padding:7px 10px}.search svg{width:15px;height:15px;color:#8b96a8;flex-shrink:0}.search input{background:transparent;border:0;min-width:0;width:100%;font-size:12px;outline-offset:8px;color:var(--ink)}.list-head{display:grid;grid-template-columns:minmax(210px,1.05fr) minmax(240px,1.5fr) 170px;gap:24px;padding:11px 24px;background:#fafbfe;color:#8690a1;font-size:11px}.list-head span:last-child{text-align:right}.environment{padding:22px 24px;border-top:1px solid var(--line)}.environment:first-child{border-top:0}.environment-grid{display:grid;grid-template-columns:minmax(210px,1.05fr) minmax(240px,1.5fr) 170px;gap:24px;align-items:center}.identity{display:flex;align-items:center;gap:13px;min-width:0}.env-mark{width:40px;height:44px;border-radius:10px;background:#eff2f9;color:#657799;display:grid;place-items:center;flex-shrink:0;font-size:15px;font-weight:650}.identity h3{font-size:14px;font-weight:600;overflow-wrap:anywhere}.identity small{display:block;font-size:11px;margin-top:3px;overflow-wrap:anywhere}.state-hint{font-size:12px;color:var(--muted);margin-top:6px;line-height:1.65;overflow-wrap:anywhere}.row-action{display:flex;flex-direction:column;align-items:flex-end;gap:7px}.row-action .button{font-size:12px;padding:9px 12px;min-height:36px}.detail-toggle{border:0;background:none;color:var(--muted);font-size:11px;padding:3px 0}.detail-toggle:hover{color:var(--blue)}.row-details{margin:18px 0 0 53px;padding:17px 19px;background:#f8fafd;border-radius:8px}.detail-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-bottom:13px}.detail-item dt{color:var(--muted);font-size:11px}.detail-item dd{margin:4px 0 0;font-size:12px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.raw-state{font-size:12px;color:var(--muted);margin:10px 0 14px;overflow-wrap:anywhere}.detail-actions{display:flex;gap:9px;flex-wrap:wrap}.detail-actions .button{font-size:12px;padding:7px 10px;min-height:32px}.danger{color:#a64e45}.empty{padding:54px 24px;text-align:center;color:var(--muted)}.empty strong{display:block;font-size:16px;color:var(--ink);margin-bottom:8px}.workspace-foot{padding:14px 24px;border-top:1px solid var(--line);background:#fafbfe;font-size:12px;color:var(--muted);display:flex;gap:12px;justify-content:space-between;flex-wrap:wrap}.notice{border:1px solid #edceaa;background:#fff7ec;color:#885824;padding:13px 16px;border-radius:8px;margin:0 0 18px;font-size:13px;display:flex;align-items:center;justify-content:space-between;gap:14px}.notice.success{background:#edf6f2;border-color:#cbe2d8;color:var(--green)}.notice button{background:none;border:0;color:inherit;font-size:12px;flex-shrink:0}.settings{margin-top:22px;background:#fff;border:1px solid var(--line);border-radius:12px}.settings>summary{padding:18px 22px;display:flex;justify-content:space-between;gap:16px;align-items:center;cursor:pointer;list-style:none;font-size:13px;font-weight:600}.settings>summary::-webkit-details-marker{display:none}.settings>summary:after{content:"＋";font-size:19px;color:#8490a3;font-weight:400}.settings[open]>summary:after{content:"−"}.summary-note{font-weight:400;font-size:12px;color:var(--muted);margin-left:16px}.settings-body{padding:0 24px 24px}.settings-section{border-top:1px solid var(--line);padding-top:22px;margin-top:4px}.settings-section+.settings-section{margin-top:24px}.settings-section h3{margin-bottom:8px}.settings-section p{font-size:12px;color:var(--muted);max-width:780px;margin-bottom:15px}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.field{display:block;font-size:12px;color:var(--muted);margin:12px 0}.field input,.field select{display:block;width:100%;margin-top:6px;border:1px solid #d7deea;border-radius:7px;padding:10px 11px;background:#fff;color:var(--ink)}.field input[type=file]{font-size:12px}.checkbox{display:flex;gap:9px;align-items:flex-start;font-size:13px;margin:15px 0;cursor:pointer}.checkbox input{accent-color:var(--blue);margin-top:4px;flex-shrink:0}.profile-options{display:grid;grid-template-columns:1fr 1fr;gap:0 20px;padding:6px 14px;background:#f8fafd;border-radius:8px;max-height:250px;overflow:auto}.profile-options .checkbox{font-size:12px;margin:9px 0;overflow-wrap:anywhere}.settings .button{font-size:12px}.settings details>summary{font-size:12px;cursor:pointer;color:var(--muted);padding:10px 0}.settings details{margin:10px 0}.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}.footnote{font-size:11px;color:#8791a1;margin:20px 4px 0;line-height:1.8}dialog{padding:28px;border:1px solid var(--line);border-radius:14px;max-width:480px;width:calc(100% - 32px);box-shadow:0 20px 70px #18294726;color:var(--ink)}dialog::backdrop{background:#1c2c454f}dialog h2{font-size:20px}dialog p{font-size:13px;color:var(--muted);margin:14px 0 22px;white-space:pre-line}dialog .actions{justify-content:flex-end}.skip{position:absolute;left:10px;top:-50px;background:white;padding:8px}.skip:focus{top:10px}
+@media(max-width:900px){.list-head{display:none}.environment-grid{grid-template-columns:minmax(180px,1fr) minmax(180px,1.2fr)}.row-action{grid-column:1/-1;flex-direction:row;justify-content:flex-end}.steps{gap:10px}.step-arrow{display:none}.summary-note{display:none}.connection-side{max-width:180px}.page-head{align-items:flex-start}.head-actions{flex-direction:column}}
+@media(max-width:600px){.top-inner{padding:0 18px}.topbar{height:58px}main{padding:26px 16px}.page-head{display:block}h1{font-size:28px}.head-actions{flex-direction:row;margin-top:20px}.connection-strip{padding:16px;display:block}.connection-side{text-align:left;max-width:none;margin:13px 0 0 56px}.steps{display:grid;gap:8px;margin:18px 0 24px}.environment,.workspace-heading{padding:18px}.environment-grid{grid-template-columns:1fr;gap:13px}.state-cell{padding-left:53px}.row-action{padding-left:53px;justify-content:flex-start;align-items:center;flex-wrap:wrap}.toolbar{padding:12px 18px 0;flex-wrap:wrap;gap:4px}.search{order:-1;max-width:none}.filters{gap:18px}.row-details{margin-left:0;padding:14px}.detail-grid,.form-grid,.profile-options{grid-template-columns:1fr}.workspace-foot{padding:13px 18px}.settings-body{padding:0 18px 18px}.settings>summary{padding:16px 18px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+.review-panel{padding:24px;background:#edf3ff;border-bottom:1px solid #d4e0fa}.review-panel h2{font-size:19px;margin-top:4px}.review-panel p{margin-top:8px;max-width:830px;color:#4c617f;font-size:13px}.review-error{background:#fff0eb}.row-tools{display:flex;gap:12px;align-items:center}.saved-time{display:block;margin-top:6px;font-variant-numeric:tabular-nums}.removed-row{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:12px 0;border-top:1px solid var(--line)}.removed-row>span{overflow-wrap:anywhere}.row-action{min-width:190px}@media(max-width:600px){.review-panel{padding:18px}.row-action{min-width:0}}
+</style>
+</head>
+<body>
+<a class="skip" href="#environments">跳到账号环境</a>
+<header class="topbar"><div class="top-inner"><a class="brand" href="/"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="4" width="12" height="12" rx="4"/><path d="M9 20h7a4 4 0 0 0 4-4V9"/></svg></span>本地账号浏览器</a><a class="top-link" href="/">← 返回账号管理</a></div></header>
+<main>
+<div class="page-head"><div><div class="eyebrow">账号环境 · 跨电脑接续</div><h1>自动同步</h1><p class="intro">直接保存本机账号数据到云端，无需重新打开网站。</p></div><div class="head-actions"><button class="button" id="settings-link">连接设置</button><button class="button primary" id="now" data-network><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1"/></svg><span>立即同步</span></button></div></div>
+<div id="notice" class="notice" role="status" hidden><span id="notice-text"></span><button id="dismiss">收起提示</button></div>
+<div class="connection-strip"><div class="connection-main"><div class="cloud-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M7 18H6a4 4 0 0 1-.7-7.9A6.5 6.5 0 0 1 18 9a4.5 4.5 0 0 1 0 9h-1"/><path d="m9 14 3-3 3 3m-3-3v9"/></svg></div><div><div class="connection-title">金山文档 <span id="connection-badge" class="badge neutral">正在读取</span></div><div class="connection-note" id="connection-note">正在读取连接和环境名单…</div></div></div><div class="connection-side"><strong id="device">当前电脑</strong><span id="last-check">等待获取云端名单</span></div></div>
+<div class="steps" aria-label="同步使用步骤"><div class="step"><b>1</b><span><em>新建并登录</em> · 在账号管理中完成</span></div><span class="step-arrow" aria-hidden="true">→</span><div class="step"><b>2</b><span><em>确认保存到云端</em> · 保存后锁定版本</span></div><span class="step-arrow" aria-hidden="true">→</span><div class="step"><b>3</b><span><em>另一台电脑接收</em> · 打开后验证登录</span></div></div>
+<section class="workspace" id="environments" aria-labelledby="environment-title">
+<div id="review-panel" class="review-panel" hidden aria-live="polite"><span class="eyebrow">保存进度</span><h2 id="review-title"></h2><p id="review-message"></p><div class="actions"><button class="button primary" id="review-save" data-network>重试保存</button><button class="button" id="review-open" data-network>打开账号</button><button class="button quiet" id="review-close">收起提示</button></div></div>
+<div class="workspace-heading"><div class="heading-line"><h2 id="environment-title">账号环境</h2><span id="total-count" class="count">读取中</span></div><a href="/" class="top-link">去新建环境 ↗</a></div>
+<div class="toolbar"><div class="filters" aria-label="筛选环境"><button class="filter" data-filter="all" aria-pressed="true">全部<span id="count-all">0</span></button><button class="filter" data-filter="attention" aria-pressed="false">需要我处理<span id="count-attention">0</span></button><button class="filter" data-filter="locked" aria-pressed="false">已保存<span id="count-locked">0</span></button></div><label class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><input id="search" type="search" placeholder="搜索环境名称或编号" aria-label="搜索环境名称或编号"></label></div>
+<div class="list-head" aria-hidden="true"><span>环境名称</span><span>同步进度 / 下一步</span><span>操作</span></div><div id="handoffs"><div class="empty">正在读取账号环境…</div></div>
+<div class="workspace-foot"><span>未手动指定固定网页时，保存账号会记住当前网页；已有固定网页会保留，不恢复其他旧标签。窗口开着时保存最新状态并保持打开，窗口已关闭时核对本机保存的数据。</span><span id="mode-note">每分钟检查云端名单</span></div>
+</section>
+<details class="settings" id="removed-section"><summary><span>已移除的环境 <span id="removed-count" class="count">0</span><span class="summary-note">误删可在这里恢复；只影响这台电脑</span></span></summary><div class="settings-body" id="removed-list"></div></details>
+<details class="settings" id="settings"><summary><span>连接与高级设置<span class="summary-note">已接入的电脑，日常使用无需修改</span></span></summary><div class="settings-body">
+<section class="settings-section"><h3>同步范围</h3><p>自动模式会加入本机新建的环境，并发现云端已保存的环境。加入名单后，仍需确认登录并保存，才会上传。</p><label class="checkbox"><input id="auto-discover" type="checkbox" checked><span>自动加入新环境，并接收云端环境名单</span></label><div id="manual-profiles" hidden><p>关闭自动模式后，只同步选中的环境。</p><div id="profiles" class="profile-options">正在读取环境…</div></div><div class="form-grid"><label class="field">保存方式<select id="storage"><option value="cell">文本附件 · 压缩不加密</option><option value="chunks" disabled>旧版文字分片（可切换为文本附件）</option><option value="attachment" disabled>旧版附件试验（可切换为文本附件）</option></select></label></div><p>文件只压缩、不加密；能访问附件的人可以读取账号数据。下载核对后才发布新版本，保留当前及上一版本。</p>
+<details><summary>更换授权或连接另一张表</summary><p>当前授权可继续使用。只有更换同步目标时，才需要填写下面的内容。</p><label class="checkbox"><input id="reuse" type="checkbox"><span>导入这台电脑已保存的试用授权</span></label><label class="field">脚本调用地址<input id="endpoint" type="url" autocomplete="off" placeholder="粘贴金山文档的外部调用地址"></label><div class="form-grid"><label class="field">脚本令牌<input id="token" type="password" autocomplete="off"></label><label class="field">同步口令（两台电脑相同，至少十二个字符）<input id="password" type="password" autocomplete="new-password"></label></div><p><a href="/local/wps-script" download="账号同步云端更新脚本.js">下载云端脚本</a> · 仅云端脚本需要更新时使用。账号数据保存在“账号单格同步”表中。</p></details>
+<div class="actions"><button class="button primary" id="connect" data-network>保存同步设置</button><button class="button" id="publish" data-network hidden>上传所选环境的待保存内容</button></div></section>
+<section class="settings-section"><h3>连接另一台电脑</h3><p>已自动接入的安装包无需再次导入。其他安装方式，可以用连接文件带入相同的授权和同步口令。</p><div class="form-grid"><label class="field">连接文件保护密码（至少十二个字符）<input id="connection-password" type="password" autocomplete="new-password"></label><label class="field">已有连接文件<input id="connection-file" type="file" accept=".abpack"></label></div><div class="actions"><button class="button" id="export" data-network>导出加密连接文件</button><button class="button" id="import" data-network>导入并接入同步</button></div><p style="margin-top:14px">连接文件含同步授权，只用于你自己的电脑；请单独保管保护密码。</p></section>
+</div></details>
+<p class="footnote">已锁定的云端版本只在你主动更新时替换；平时自动保存留在本机。已接收的环境在确认前会暂停回传和继续覆盖。<br>同一账号请轮流使用两台电脑。数据接收成功后，网站仍可能要求重新验证登录。</p>
+</main>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-description"><h2 id="confirm-title"></h2><p id="confirm-description"></p><div class="actions"><button class="button" id="confirm-cancel">取消</button><button class="button primary" id="confirm-submit">继续</button></div></dialog>
+<script id="sync-state-model">
+function presentProfile(p) {
+  const times = [p.cloudSavedAt, p.lastSaved].filter(t => t && Number.isFinite(Date.parse(t))).sort((a,b) => Date.parse(b)-Date.parse(a));
+  const cloudKnown = !!(p.version && p.version !== '0');
+  const result = {cloudKnown, cloudTime:times[0] || '', attention:true, tone:'wait', label:'待首次保存', hint:'已经登录使用过？直接点“保存到云端”，无需重新打开账号。', action:'save'};
+  const status = p.status || '';
+  if (/你已标记登录异常/.test(status)) return {...result,label:'已暂停交接',hint:'本机数据和已确认备份已保留。登录恢复正常后再保存。',tone:'error'};
+  if (p.localCaptureRequired) return {...result,label:'本机保存待检查',hint:status || '最新登录信息尚未完整保存，请打开环境检查后再保存。',tone:'error'};
+  if (/失败|超时|错误|不是支持|不支持|不完整|不一致|过大|超过|超出|冲突|未通过|尚未支持|尚未安装|不符|会话为空|已变化/.test(status)) return {...result,label:'需要处理',hint:status,tone:'error',action:'details'};
+  if (p.reviewRequired && cloudKnown && p.lastPulled) return {...result,label:'已接收，等你检查',hint:'登录尚未验证；点右侧直接打开检查。确认前保留现有数据。',tone:'info'};
+  if (p.reviewRequired) return {...result,label:cloudKnown?'等待保存确认':'待首次保存',hint:cloudKnown?'可直接保存本机数据；不确定登录状态时，再打开账号检查。':result.hint};
+  if (p.locked) return {...result,label:'已保存到云端',hint:'日常变化仅保存在本机；需要交接新状态时再主动更新。',tone:'good',attention:false};
+  if (p.pending) return {...result,label:'有更新待上传',hint:'本机有更新，请确认登录并保存；云端完成后会显示保存时间。'};
+  if (cloudKnown) return {...result,label:'已保存，尚未锁定',hint:'可确认登录并锁定，避免自动保存覆盖云端版本。',tone:'info'};
+  return {...result,hint:status || result.hint};
+}
+</script>
+<script>
+const $=id=>document.getElementById(id);
+let key='',busy=false,current=null,filter='all',viewSignature='',stateRequest=null,stale=false,confirmAction=null,activeReview=null,removedSignature='';
+const el=(tag,className,text)=>{const e=document.createElement(tag);if(className)e.className=className;if(text!==undefined)e.textContent=text;return e};
+function dateText(value){const d=new Date(value);return value&&Number.isFinite(d.getTime())?d.toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}):'暂无记录'}
+function selected(){return [...document.querySelectorAll('input[name=profile]:checked')].map(e=>e.value)}
+function notice(message,good=false){$('notice-text').textContent=message;$('notice').className='notice'+(good?' success':'');$('notice').hidden=false}
+function setBusy(value){busy=value;$('review-close').disabled=value;document.querySelectorAll('[data-network]').forEach(b=>b.disabled=value||!key);$('now').querySelector('span').textContent=value?'正在处理…':'立即同步'}
+function confirmOperation(title,description,button,action){$('confirm-title').textContent=title;$('confirm-description').textContent=description;$('confirm-submit').textContent=button;confirmAction=action;$('confirm-dialog').showModal()}
+function renderReview(){
+  $('review-panel').hidden=!activeReview;if(!activeReview)return;
+  $('review-title').textContent=activeReview.name+' · '+({checking:'准备保存',saving:'正在保存，请稍候',saved:'已保存到云端',error:'这次没有保存成功'}[activeReview.phase]);
+  $('review-message').textContent=activeReview.message;
+  $('review-panel').className='review-panel '+(activeReview.phase==='error'?'review-error':'');
+  $('review-save').hidden=activeReview.phase!=='error';$('review-open').hidden=activeReview.phase!=='error';
+  $('review-close').textContent=activeReview.phase==='saved'?'完成':'收起提示';
+  $('review-close').disabled=busy;
+}
+async function openReview(p){
+  await run(async()=>{
+    const r=await call('/local/wps-open-review',{profileId:p.profileId,view:'website'}),result=await r.json();
+    notice(result.message+'。使用完可直接关闭，随后在这里保存到云端。',true);
+  });
+}
+async function saveReview(){
+  if(!activeReview||busy)return;
+  const review=activeReview;review.phase='saving';review.message=review.generation?'正在等待当前操作结束、采集最新登录数据并上传到云端，账号窗口会保持打开。':'正在核对本机已保存的数据并上传到云端，不会打开账号窗口。';renderReview();
+  $('review-panel').scrollIntoView({block:'nearest'});
+  let failure='';
+  const ok=await run(async()=>{try{
+    const r=await call(review.generation?'/local/wps-save-current':'/local/wps-lock',{profileId:review.profileId,confirmed:true,source:review.generation?'running':'saved',reviewGeneration:review.generation}),result=await r.json();
+    const saved=result.profiles?.find(p=>p.profileId===review.profileId);
+    if(!saved?.locked||saved.reviewRequired||!saved.lastSaved)throw Error('尚未确认云端保存结果，请查看环境状态。');
+    review.phase='saved';review.message='保存成功：'+dateText(saved.lastSaved)+'，已在金山文档回读核对。其他电脑会在下一次同步时发现；已有待确认的副本需要主动接收。网站登录是否有效仍以目标电脑打开后的结果为准。';
+  }catch(e){failure=e.message;throw e}});
+  if(!ok){review.phase='error';review.message='未完成保存：'+(failure||'状态读取失败，请查看上方提示。')+' 原有数据已保留。'}
+  renderReview();
+}
+function saveProfile(p){
+  if(busy)return;
+  activeReview={profileId:p.profileId,name:p.name,generation:p.running?p.generation:null,phase:'checking'};
+  saveReview();
+}
+function removeProfile(p){confirmOperation('从这台电脑移除“'+p.name+'”','移除后，这个环境将从本机列表和账号管理中消失，也不会被自动同步拉回来。已有本机数据会放入回收站，可在“已移除的环境”恢复。\n\n云端和其他电脑的副本会保留。正在运行的环境需要先关闭。','移到本机回收站',()=>run(async()=>{await call('/local/wps-remove',{profileId:p.profileId,confirmed:true});if(activeReview?.profileId===p.profileId){activeReview=null;renderReview()}await loadProfiles()},'已从这台电脑移除；需要时可在下方恢复。'))}
+function renderRemoved(){
+  const rows=current?.removedProfiles||[],signature=JSON.stringify(rows);if(signature===removedSignature)return;removedSignature=signature;
+  $('removed-count').textContent=rows.length;$('removed-list').replaceChildren();
+  if(!rows.length)$('removed-list').append(el('p','muted','没有已移除的环境。'));
+  for(const p of rows){const row=el('div','removed-row');row.append(el('span','',p.name),makeAction('恢复到列表',()=>run(async()=>{await call('/local/wps-undo-remove',{profileId:p.profileId,confirmed:true});await loadProfiles()},'已恢复到列表；请重新检查登录。')));$('removed-list').append(row)}
+}
+function makeAction(label,action,className='button'){const b=el('button',className,label);b.type='button';b.dataset.network='';b.disabled=busy||!key;b.onclick=action;return b}
+function renderProfiles(force=false){
+  if(!current)return;
+  const profiles=current.profiles||[],query=$('search').value.trim().toLocaleLowerCase();
+  const signature=JSON.stringify([profiles,filter,query,busy]);
+  if(!force&&signature===viewSignature)return;
+  viewSignature=signature;
+  const openIds=new Set([...document.querySelectorAll('.row-details:not([hidden])')].map(e=>e.dataset.profile));
+  const focused=document.activeElement,focusId=focused?.closest('.environment')?.dataset.profile,focusAction=focused?.dataset.action;
+  const visible=profiles.filter(p=>{const m=presentProfile(p);return (filter==='all'||filter==='attention'&&m.attention||filter==='locked'&&p.locked)&&(!query||(p.name+' '+p.profileId).toLocaleLowerCase().includes(query))});
+  $('handoffs').replaceChildren();
+  if(!visible.length){const empty=el('div','empty');empty.append(el('strong','',profiles.length?'没有匹配的环境':current.enabled?'还没有同步环境':'先接入金山文档'));empty.append(el('p','',profiles.length?'换个关键词，或切换到“全部”。':current.enabled?'在账号管理中新建环境，登录后回到这里确认保存。':'打开下方连接设置，导入连接文件或沿用本机授权。'));$('handoffs').append(empty)}
+  for(const p of visible){
+    const m=presentProfile(p),row=el('article','environment');row.dataset.profile=p.profileId;
+    const grid=el('div','environment-grid'),identity=el('div','identity'),name=el('div');
+    const mark=el('span','env-mark',(p.name||'环').slice(0,1));mark.setAttribute('aria-hidden','true');
+    name.append(el('h3','',p.name||p.profileId),el('small','','编号 '+p.profileId));identity.append(mark,name);
+    const state=el('div','state-cell');state.append(el('span','badge '+m.tone,m.label),el('p','state-hint',m.hint));
+    const actions=el('div','row-action'),details=el('div','row-details');details.dataset.profile=p.profileId;details.hidden=!openIds.has(p.profileId);details.id='environment-'+p.profileId;
+    if(m.cloudTime)state.append(el('small','saved-time','云端保存 '+dateText(m.cloudTime)));
+    const toggle=el('button','detail-toggle',details.hidden?'保存记录与故障恢复 ↓':'收起记录 ↑');toggle.dataset.action='details';toggle.setAttribute('aria-expanded',String(!details.hidden));toggle.setAttribute('aria-controls',details.id);toggle.onclick=()=>{details.hidden=!details.hidden;toggle.textContent=details.hidden?'保存记录与故障恢复 ↓':'收起记录 ↑';toggle.setAttribute('aria-expanded',String(!details.hidden))};
+    const primary=p.localExists===false?makeAction('移除这条记录',()=>removeProfile(p)):makeAction('保存到云端',()=>saveProfile(p),'button primary');primary.dataset.action='primary';
+    const rowTools=el('div','row-tools');rowTools.append(toggle);
+    if(p.localExists!==false)rowTools.append(makeAction('移除',()=>removeProfile(p),'detail-toggle danger'));
+    actions.append(primary);
+    if(p.localExists!==false)actions.append(makeAction(p.running?'显示账号窗口':'打开账号',()=>openReview(p),'button'));
+    actions.append(rowTools);
+    const metrics=el('dl','detail-grid');
+    for(const [label,value] of [['云端版本保存',dateText(m.cloudTime)],['最近检查云端',dateText(p.lastPulled)],['确认可用的本机备份',p.hasConfirmedBackup?dateText(p.confirmedAt):'尚未确认']]){
+      const cell=el('div','detail-item');cell.append(el('dt','',label),el('dd','',value));metrics.append(cell);
+    }
+    const raw=el('p','raw-state','程序状态：'+(p.status||'等待同步'));
+    const more=el('div','detail-actions');
+    more.append(makeAction('使用云端版本',()=>confirmOperation('使用云端版本','环境：'+p.name+'\n\n请先关闭本机这个环境。继续后会备份并替换本机登录快照，随后到账号管理打开并验证登录。','备份并接收',()=>run(()=>call('/local/wps-receive',{profileId:p.profileId,confirmed:true}),'接收操作已完成，请查看状态并验证登录。'))));
+    more.append(makeAction('登录异常，暂停交接',()=>run(()=>call('/local/wps-protect',{profileId:p.profileId}),'已暂停此环境的上传和覆盖。'),'button danger'));
+    if(p.hasConfirmedBackup)more.append(makeAction('恢复可用备份',()=>confirmOperation('恢复确认可用的备份','环境：'+p.name+'\n\n请先关闭此环境。继续后会替换本机登录快照，恢复后仍需验证登录。网站已撤销的登录不能靠备份恢复。','恢复本机备份',()=>run(()=>call('/local/wps-restore-confirmed',{profileId:p.profileId}),'已恢复本机备份，请打开环境检查登录。'))));
+    details.append(metrics,raw,more);grid.append(identity,state,actions);row.append(grid,details);$('handoffs').append(row);
+    if(focusId===p.profileId&&focusAction){const target=[primary,toggle].find(e=>e.dataset.action===focusAction);target?.focus({preventScroll:true})}
+  }
+}
+function render(data){
+  current=data;key=data.csrf;
+  if(activeReview&&activeReview.phase==='checking'){
+    const saved=data.profiles?.find(p=>p.profileId===activeReview.profileId);
+    if(saved?.locked&&!saved.running&&!saved.reviewRequired&&saved.lastSaved&&saved.lastSaved!==activeReview.previousSave){activeReview.phase='saved';activeReview.message='保存成功：'+dateText(saved.lastSaved)+'，已上传金山文档并回读核对。';renderReview()}
+  }
+  const profiles=data.profiles||[],models=profiles.map(presentProfile);
+  $('count-all').textContent=profiles.length;$('count-attention').textContent=models.filter(m=>m.attention).length;$('count-locked').textContent=profiles.filter(p=>p.locked).length;
+  $('total-count').textContent=profiles.length+' 个环境';
+  const catalogGood=!!data.lastCatalogAt&&/^已获取/.test(data.catalogStatus||'');
+  const badge=$('connection-badge');badge.textContent=stale?'状态读取中断':!data.enabled?'尚未开启':data.autoDiscover&&catalogGood?'已连接':data.autoDiscover&&data.catalogStatus?'连接待检查':'已配置';
+  badge.className='badge '+(stale?'error':!data.enabled?'neutral':data.autoDiscover&&catalogGood?'good':'wait');
+  $('connection-note').textContent=stale?'下面保留的是上次读取的状态，尚未确认最新进度。':!data.enabled?'请先完成下方连接设置。':data.autoDiscover?(data.catalogStatus||'自动发现已开启，等待获取云端名单。'):'当前为手动选择模式，不会自动加入新环境。';
+  $('device').textContent=data.device?'当前电脑 · '+data.device:'当前电脑';
+  $('last-check').textContent=data.lastCatalogAt?'最近获取名单 '+dateText(data.lastCatalogAt):'尚未获取云端名单';
+  $('mode-note').textContent=data.enabled?(data.autoDiscover?'每分钟检查名单 · 锁定版本仅主动更新':'手动选择环境 · 锁定版本仅主动更新'):'自动同步尚未开启';
+  renderProfiles();renderRemoved();setBusy(busy);
+}
+async function state(){
+  if(stateRequest)return stateRequest;
+  stateRequest=(async()=>{const r=await fetch('/local/wps-status',{cache:'no-store',signal:AbortSignal.timeout(8000)});if(!r.ok)throw Error('无法读取同步状态，请确认本地程序正在运行。');const data=await r.json();stale=false;render(data);return data})();
+  try{return await stateRequest}finally{stateRequest=null}
+}
+async function call(path,body={}){
+  let r;try{r=await fetch(path,{method:'POST',signal:AbortSignal.timeout(75000),headers:{'Content-Type':'application/json','X-Wps-Sync-Key':key},body:JSON.stringify(body)});}
+  catch(e){if(e.name==='TimeoutError'||e.name==='AbortError')throw Error('等待已超时，云端结果尚未确认。请先查看状态，不要重复保存；本机数据已保留。');throw e;}
+  if(!r.ok){let message='处理失败，请稍后重试。';try{const d=await r.json();message=d.error||message}catch{}throw Error(message)}return r;
+}
+async function run(action,message){
+  if(busy)return;setBusy(true);$('notice').hidden=true;
+  try{if(stateRequest)await stateRequest;await action();await state();if(message)notice(message,true);return true}
+  catch(e){notice(e.message||'处理失败，请检查状态。');try{await state()}catch{stale=true;if(current)render(current)}return false}
+  finally{setBusy(false)}
+}
+async function loadProfiles(){
+  const r=await fetch('/ui/api/profiles');if(!r.ok)throw Error('无法读取本机环境名单。');
+  const data=await r.json();$('profiles').replaceChildren();
+  for(const p of data.profiles||[]){const label=el('label','checkbox'),input=el('input');input.type='checkbox';input.name='profile';input.value=p.id;input.checked=(current?.profileIds||[]).includes(p.id);label.append(input,el('span','',p.name+' · '+p.id));$('profiles').append(label)}
+  if(!data.profiles?.length)$('profiles').textContent='本机尚无环境，请先到账号管理新建。';
+}
+function scopeVisibility(){$('manual-profiles').hidden=$('auto-discover').checked;$('publish').hidden=$('auto-discover').checked}
+$('search').oninput=()=>renderProfiles();
+document.querySelectorAll('[data-filter]').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;document.querySelectorAll('[data-filter]').forEach(e=>e.setAttribute('aria-pressed',String(e===b)));renderProfiles()});
+$('settings-link').onclick=()=>{$('settings').open=true;$('settings').scrollIntoView({block:'start',behavior:'auto'});$('settings').querySelector('summary').focus({preventScroll:true})};
+$('dismiss').onclick=()=>{$('notice').hidden=true};
+$('review-save').onclick=()=>{const p=current?.profiles?.find(p=>p.profileId===activeReview?.profileId);if(p)saveProfile(p)};
+$('review-open').onclick=()=>{if(activeReview)openReview(activeReview)};
+$('review-close').onclick=()=>{activeReview=null;renderReview()};
+$('auto-discover').onchange=scopeVisibility;
+$('confirm-cancel').onclick=()=>{$('confirm-dialog').close();confirmAction=null};
+$('confirm-dialog').oncancel=()=>{confirmAction=null};
+$('confirm-submit').onclick=()=>{const action=confirmAction;confirmAction=null;$('confirm-dialog').close();if(action)action()};
+$('connect').onclick=()=>run(async()=>{const r=await call('/local/wps-config',{reuseTrial:$('reuse').checked,storage:$('storage').value,endpoint:$('endpoint').value,token:$('token').value,password:$('password').value,profileIds:selected(),autoDiscover:$('auto-discover').checked});render(await r.json());$('token').value='';$('password').value='';await call('/local/wps-sync-now')},'设置已保存。首次上传仍需在对应环境确认登录并保存。');
+$('now').onclick=()=>run(()=>call('/local/wps-sync-now'),'本轮同步检查已结束；需要确认或出错的环境，请查看各自状态。');
+$('publish').onclick=()=>run(async()=>{const ids=selected();if(!ids.length)throw Error('请先选择环境。');for(const profileId of ids)await call('/local/wps-publish',{profileId})},'上传检查已结束，请查看各环境的保存结果。');
+$('export').onclick=()=>run(async()=>{const r=await call('/local/wps-connection-export',{password:$('connection-password').value});const u=URL.createObjectURL(await r.blob());const a=el('a');a.href=u;a.download='账号自动同步连接.abpack';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)},'连接文件已生成，请使用相同的保护密码在另一台电脑导入。');
+$('import').onclick=()=>run(async()=>{const file=$('connection-file').files[0];if(!file)throw Error('请选择连接文件。');await call('/local/wps-config',{connection:JSON.parse(await file.text()),password:$('connection-password').value});const data=await state();$('auto-discover').checked=data.autoDiscover!==false;$('storage').value=data.storage||'cell';$('reuse').checked=!data.configured;scopeVisibility();await loadProfiles();await call('/local/wps-sync-now')},'连接已导入，请查看环境接收状态。');
+async function load(){setBusy(false);const initial=await state();$('auto-discover').checked=initial.autoDiscover!==false;$('storage').value=initial.storage||'cell';$('reuse').checked=!initial.configured;scopeVisibility();await loadProfiles()}
+load().catch(e=>{notice(e.message);if(!current)$('handoffs').replaceChildren(el('div','empty','无法读取环境。请确认本地程序已启动，再刷新页面。'))});
+setInterval(()=>{if(!busy&&!$('confirm-dialog').open)state().catch(()=>{stale=true;if(current)render(current);else notice('无法读取状态，请确认本地程序正在运行。')})},5000);
+</script>
+</body>
+</html>

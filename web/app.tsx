@@ -2,6 +2,9 @@ import { Channel } from "@tauri-apps/api/core";
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
+import "./compact.css";
+import { LOCAL_TOOLS, LocalToolPanels, matchesSaveScope, type LocalToolPath, type SaveScope } from "./workspace-tools";
+import { AccountHome } from "./account-home";
 import "./proxies.css";
 import { ProxiesPage } from "./proxies.tsx";
 import { ProxyProviderOffer } from "./proxy-offer.tsx";
@@ -136,19 +139,20 @@ const REFRESH_MS = 3000;
 const PROFILE_PAGE_SIZE = 50;
 const PAGE_SIZES = [25, 50, 100, 200];
 
-const PAGE_TITLES: Record<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash", string> = {
-  profiles: "Profiles",
-  scripts: "Scripts",
-  settings: "Settings",
-  extensions: "Extensions",
-  proxies: "Proxies",
-  trash: "Trash",
+const PAGE_TITLES: Record<"profiles" | "manage" | "scripts" | "settings" | "extensions" | "proxies" | "trash", string> = {
+  profiles: "账号列表",
+  manage: "高级账号表格与批量管理",
+  scripts: "脚本",
+  settings: "设置",
+  extensions: "扩展管理",
+  proxies: "代理",
+  trash: "回收站",
 };
 
 const SETTINGS_TABS = [
-  { key: "account", label: "Account" },
-  { key: "team", label: "Workspace" },
-  { key: "advanced", label: "Advanced" },
+  { key: "account", label: "账号" },
+  { key: "team", label: "工作区" },
+  { key: "advanced", label: "高级设置" },
 ] as const;
 
 type SettingsTab = (typeof SETTINGS_TABS)[number]["key"];
@@ -163,14 +167,14 @@ const MAX_CUSTOM_NO = 12;
  * Only the checkbox column is fixed; everything else can be hidden.
  */
 const COLUMNS = [
-  { key: "no", label: "No.", sort: true, width: 96 },
-  { key: "name", label: "Name", sort: true, width: 220 },
-  { key: "group", label: "Group", sort: true, width: 120 },
-  { key: "platform", label: "Platform", sort: true, width: 128 },
-  { key: "tags", label: "Tags", sort: false, width: 140 },
-  { key: "proxy", label: "Proxy", sort: true, width: 160 },
+  { key: "no", label: "编号", sort: true, width: 96 },
+  { key: "name", label: "名称", sort: true, width: 220 },
+  { key: "group", label: "分组", sort: true, width: 120 },
+  { key: "platform", label: "平台", sort: true, width: 128 },
+  { key: "tags", label: "标签", sort: false, width: 140 },
+  { key: "proxy", label: "代理", sort: true, width: 160 },
   /* Every row action lives here, beside Open/Close — no hover reveal. */
-  { key: "action", label: "Action", sort: false, width: 230 },
+  { key: "action", label: "操作", sort: false, width: 230 },
 ] as const;
 
 /** Width of the always-present select-all checkbox column. */
@@ -180,9 +184,9 @@ type ColumnKey = (typeof COLUMNS)[number]["key"];
 type SortKey = ColumnKey | "status";
 
 const THEMES = [
-  { key: "system", label: "System", icon: "laptop" },
-  { key: "light", label: "Light", icon: "sun" },
-  { key: "dark", label: "Dark", icon: "moon" },
+  { key: "system", label: "跟随系统", icon: "laptop" },
+  { key: "light", label: "浅色", icon: "sun" },
+  { key: "dark", label: "深色", icon: "moon" },
 ] as const;
 
 function readTheme(): ThemeChoice {
@@ -520,7 +524,10 @@ const PLATFORM_MARKS: Record<string, { key: string; path: string }> = {
 };
 
 const KNOWN_PLATFORMS: { value: string; label: string }[] = [
-  { value: "", label: "(none)" },
+  { value: "", label: "未设置，打开空白页" },
+  { value: "xiaohongshu.com", label: "小红书" },
+  { value: "douyin.com", label: "抖音" },
+  { value: "taobao.com", label: "淘宝" },
   { value: "x.com", label: "Twitter / X" },
   { value: "instagram.com", label: "Instagram" },
   { value: "facebook.com", label: "Facebook" },
@@ -548,7 +555,7 @@ function PlatformPill({ platform }: { platform: string }) {
 
 /**
  * Group selector used in every dialog: a styled <select> of existing groups
- * plus "➕ New group…", which flips to an inline text field so you can create a
+ * plus "新建分组…", which flips to an inline text field so you can create a
  * group on the fly. Consistent with the other modal selects (no native datalist).
  */
 function GroupPicker({ value, onChange, groups, allowCreate = true }: { value: string; onChange: (v: string) => void; groups: string[]; allowCreate?: boolean }) {
@@ -556,8 +563,8 @@ function GroupPicker({ value, onChange, groups, allowCreate = true }: { value: s
   if (creating) {
     return (
       <div className="grouppick">
-        <input autoFocus placeholder="new group name" value={value} onChange={(e) => onChange(e.target.value)} />
-        <button type="button" className="btn gp-back tip" data-tip="Pick an existing group" title="Pick an existing group" onClick={() => { setCreating(false); onChange(""); }}><Icon name="chevronLeft" /></button>
+        <input autoFocus placeholder="新分组名称" value={value} onChange={(e) => onChange(e.target.value)} />
+        <button type="button" className="btn gp-back tip" data-tip="选择已有分组" title="选择已有分组" onClick={() => { setCreating(false); onChange(""); }}><Icon name="chevronLeft" /></button>
       </div>
     );
   }
@@ -569,9 +576,9 @@ function GroupPicker({ value, onChange, groups, allowCreate = true }: { value: s
         else onChange(e.target.value);
       }}
     >
-      <option value="">(ungrouped)</option>
+      <option value="">不分组</option>
       {groups.map((g) => <option key={g} value={g}>{g}</option>)}
-      {allowCreate && <option value="__new__">➕ New group…</option>}
+      {allowCreate && <option value="__new__">新建分组…</option>}
     </select>
   );
 }
@@ -582,15 +589,15 @@ function PlatformPicker({ value, onChange }: { value: string; onChange: (v: stri
   if (creating || (!!value && !known)) {
     return (
       <div className="grouppick">
-        <input autoFocus placeholder="new platform (e.g. linkedin.com)" value={value} onChange={(e) => onChange(e.target.value)} />
-        <button type="button" className="btn gp-back tip" data-tip="Pick a known platform" title="Pick a known platform" onClick={() => { setCreating(false); onChange(""); }}><Icon name="chevronLeft" /></button>
+        <input autoFocus placeholder="填写每次打开的固定网址" value={value} onChange={(e) => onChange(e.target.value)} />
+        <button type="button" className="btn gp-back tip" data-tip="选择已有网站" title="选择已有网站" onClick={() => { setCreating(false); onChange(""); }}><Icon name="chevronLeft" /></button>
       </div>
     );
   }
   return (
     <select value={value} onChange={(e) => { if (e.target.value === "__new__") { setCreating(true); onChange(""); } else onChange(e.target.value); }}>
       {KNOWN_PLATFORMS.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
-      <option value="__new__">➕ New platform…</option>
+      <option value="__new__">填写其他网站…</option>
     </select>
   );
 }
@@ -623,7 +630,7 @@ function ModeSwitchConfirmation({
           {error && <div className="modal-err" role="alert">{error}</div>}
         </div>
         <div className="modal-foot">
-          <button className="btn ghost" type="button" disabled={busy} onClick={onCancel}>Cancel</button>
+          <button className="btn ghost" type="button" disabled={busy} onClick={onCancel}>取消</button>
           <button className="btn primary" type="button" disabled={busy} onClick={onConfirm}>
             {busy ? "Switching…" : `Switch to ${toLocal ? "Local" : "Cloud"}`}
           </button>
@@ -682,15 +689,15 @@ function CopyField({ label, value, onChange }: { label: string; value: string; o
 }
 
 const AUTOMATIC_FINGERPRINT_FIELDS = [
-  ["User agent", "Automatic"],
-  ["Browser version", "Automatic · latest installed"],
-  ["GPU", "Automatic"],
-  ["CPU", "Automatic"],
-  ["RAM", "Automatic"],
-  ["Fingerprint seed", "Automatic · unique and stable"],
-  ["Timezone", "Stored · set from connection on request"],
-  ["Canvas / WebGL / audio", "Automatic"],
-  ["WebRTC", "Automatic · proxy-aware"],
+  ["浏览器标识", "自动"],
+  ["浏览器版本", "自动使用已安装版本"],
+  ["显卡", "自动"],
+  ["处理器", "自动"],
+  ["内存", "自动"],
+  ["固定指纹编号", "自动生成并固定"],
+  ["时区", "已保存，可按网络位置修改"],
+  ["画布、图形与音频", "自动"],
+  ["实时通信", "自动匹配代理"],
 ] as const;
 
 const FINGERPRINT_EDIT_WARNING = "These settings work together. Changing them can create an inconsistent fingerprint, make your browser easier to detect, or trigger account verification. We recommend automatic settings. Custom changes are your responsibility.\n\nSave fingerprint changes?";
@@ -719,55 +726,55 @@ function FingerprintSettings({
   return (
     <details className="fingerprint-settings">
       <summary>
-        <span>Fingerprint settings</span>
-        <span className="automatic-badge">{onTimezoneChange ? "Advanced" : "Automatic"}</span>
+        <span>显示、时区与设备参数</span>
+        <span className="automatic-badge">{onTimezoneChange ? "可选设置" : "自动"}</span>
       </summary>
       <div className="fingerprint-grid">
         <label className="fld">
-          <span>Browser</span>
+          <span>浏览器</span>
           <input value={engine === "firefox" ? "AliasMode Firefox" : "CloakBrowser"} readOnly tabIndex={-1} className="ro" />
         </label>
         {engine === "chromium" && (
           <label className="fld">
-            <span>Screen</span>
-            <input value={screen} disabled={disabled} placeholder="Automatic · e.g. 1920x1080" onChange={(event) => onScreenChange(event.target.value)} />
+            <span>屏幕尺寸</span>
+            <input value={screen} disabled={disabled} placeholder="自动，例如 1920x1080" onChange={(event) => onScreenChange(event.target.value)} />
           </label>
         )}
         <label className="fld">
-          <span>Operating system</span>
+          <span>操作系统</span>
           {onPlatformOsChange ? (
             <select value={platformOs} disabled={disabled} onChange={(event) => onPlatformOsChange(event.target.value)}>
-              <option value="">Automatic — match this computer</option>
+              <option value="">自动匹配本机</option>
               <option value="windows">Windows</option>
               <option value="macos">macOS</option>
               <option value="linux">Linux</option>
             </select>
           ) : (
-            <input value={{ windows: "Windows", macos: "macOS", linux: "Linux" }[platformOs] ?? "Automatic"} readOnly tabIndex={-1} className="ro" />
+            <input value={{ windows: "Windows", macos: "macOS", linux: "Linux" }[platformOs] ?? "自动"} readOnly tabIndex={-1} className="ro" />
           )}
         </label>
         {onTimezoneChange && (
           <label className="fld">
-            <span>Timezone</span>
-            <input value={timezone ?? ""} disabled={disabled} placeholder="Automatic · e.g. Europe/Paris" onChange={(event) => onTimezoneChange(event.target.value)} />
+            <span>时区</span>
+            <input value={timezone ?? ""} disabled={disabled} placeholder="自动；可填时区名称，例如 Asia/Shanghai（上海）" onChange={(event) => onTimezoneChange(event.target.value)} />
           </label>
         )}
-        {AUTOMATIC_FINGERPRINT_FIELDS.filter(([label]) => label !== "Timezone" || !onTimezoneChange).map(([label, value]) => (
+        {AUTOMATIC_FINGERPRINT_FIELDS.filter(([label]) => label !== "时区" || !onTimezoneChange).map(([label, value]) => (
           <label className="fld" key={label}>
             <span>{label}</span>
             <input value={value} readOnly tabIndex={-1} className="ro" />
           </label>
         ))}
         <div className="hint">{disabled
-          ? "Close the browser before changing fingerprint settings."
+          ? "请先关闭账号窗口，再修改设备参数。"
           : onTimezoneChange
             ? engine === "firefox"
-              ? "Only timezone can be changed. The rest of the Firefox fingerprint stays coordinated."
-              : "Screen, operating system, and timezone can be changed. CloakBrowser controls the other values."
+              ? "火狐仅支持修改时区，其他参数由浏览器协调。"
+              : "可以修改屏幕尺寸、操作系统和时区，其余保持自动。"
             : engine === "firefox"
-              ? "AliasMode Firefox uses its native profile. CDP, PDF, and Chrome extensions are unavailable."
-              : "CloakBrowser keeps the locked values coordinated. Screen and operating system are the only fingerprint settings you can override."}</div>
-        {onUndo && <button type="button" className="btn ghost" disabled={disabled} onClick={onUndo}>Undo fingerprint edits</button>}
+              ? "火狐使用原生环境，不支持谷歌扩展、调试协议和文档打印。"
+              : "固定指纹保持协调，可按需修改屏幕尺寸和操作系统。"}</div>
+        {onUndo && <button type="button" className="btn ghost" disabled={disabled} onClick={onUndo}>撤销设备参数修改</button>}
       </div>
     </details>
   );
@@ -1038,6 +1045,10 @@ function ProxyCheckFeedback({ hasProxy, state }: { hasProxy: boolean; state: Pro
 
 function App() {
   const [profiles, setProfiles] = useState<UiProfile[]>([]);
+  const [saveScope, setSaveScope] = useState<SaveScope>(()=>{
+    try { const value=localStorage.getItem('account-browser.save-scope');return value==='local'||value==='cloud'||value==='unknown'?value:'all'; } catch { return 'all'; }
+  });
+  const [saveStates, setSaveStates] = useState<Record<string,{cloudSaved:boolean|null;cloudBackupAt?:string}>>({});
   const [registeredGroups, setRegisteredGroups] = useState<string[]>([]);
   const [appMode, setAppMode] = useState<AppModeConfig | null>(null);
   const [modeBusy, setModeBusy] = useState(false);
@@ -1046,7 +1057,36 @@ function App() {
   // "profiles" is the roster; "settings" replaces it in the same content area
   // rather than opening a dialog — Settings outgrew a modal. New profile and
   // Edit stay dialogs: short forms, and a page felt like too much ceremony.
-  const [view, setView] = useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash">("profiles");
+  const [view, setView] = useState<"profiles" | "manage" | "scripts" | "settings" | "extensions" | "proxies" | "trash">("profiles");
+  const [activeTool, setActiveTool] = useState<LocalToolPath | null>(null);
+  const [openedTools, setOpenedTools] = useState<LocalToolPath[]>([]);
+  const [sharedSection, setSharedSection] = useState('bookmarks');
+  const [sharedProfile, setSharedProfile] = useState<string|undefined>();
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const openTool = (path: LocalToolPath | null) => {
+    setActiveTool(path); setToolsOpen(false);
+    if (path) setOpenedTools(previous => previous.includes(path) ? previous : [...previous, path]);
+    else setView("profiles");
+  };
+  const openHomeSetting = (key:string, profileId?:string) => {
+    if(key==='sync')openTool('/local/wps-sync');
+    else if(key==='shared'||key==='startup'||key==='extensions'){setSharedSection(key==='startup'?'pages':key==='extensions'?'extensions':'bookmarks');setSharedProfile(profileId);openTool('/local/wps-shared');}
+    else if(key==='proxy')navigateView('proxies');
+    else if(key==='transfer')openTool('/local/transfer');
+    else if(key==='logs')setToolsOpen(true);
+    else if(key==='settings'){navigateView('settings');openAccountSettings();}
+    else if(key==='manage'||key==='trash'||key==='scripts')navigateView(key);
+  };
+  const navigateView = (next: typeof view) => { setActiveTool(null); setView(next); setToolsOpen(false); };
+  useEffect(() => { setActiveTool(null); setOpenedTools(appMode?.mode === "local" ? ["/local/wps-shared"] : []); }, [appMode?.mode]);
+  useEffect(() => {
+    if (appMode?.mode !== "local" || (!activeTool && view === "profiles")) return;
+    const frame = requestAnimationFrame(() => {
+      const target = activeTool ? document.querySelector('.local-tool-panel:not([hidden])') : document.querySelector('.workspace-body:not([hidden])');
+      target?.scrollIntoView({block:"start",behavior:"auto"});
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [view, activeTool, appMode?.mode]);
   const [scriptRunOpen, setScriptRunOpen] = useState(false);
   const [scriptRunProfiles, setScriptRunProfiles] = useState<UiProfile[]>([]);
   const [showCreate, setShowCreate] = useState(false);
@@ -1203,6 +1243,21 @@ function App() {
   const desktopUpdateCheckStarted = useRef(false);
   const isCloudMode = appMode?.mode === "cloud";
   const workspaceReady = appMode?.mode === "local" || (isCloudMode && cloudWorkspaceReady(cloudAuth));
+  useEffect(()=>{
+    if(appMode?.mode!=='local'||view!=='profiles')return;
+    const controller=new AbortController();let active=true;
+    const refresh=async()=>{
+      try {
+        const response=await fetch('/local/wps-status',{signal:controller.signal,cache:'no-store'});
+        if(!response.ok)throw new Error('状态读取失败');
+        const result=await response.json();
+        if(!Array.isArray(result.profiles))throw new Error('状态不完整');
+        if(active)setSaveStates(Object.fromEntries(result.profiles.map((p:any)=>[p.profileId,{cloudSaved:p.cloudSaved===true?true:p.cloudSaved===false?false:null,cloudBackupAt:p.cloudBackupAt}])));
+      } catch { if(active)setSaveStates({}); }
+    };
+    void refresh();const timer=setInterval(()=>void refresh(),10000);
+    return ()=>{active=false;controller.abort();clearInterval(timer);};
+  },[appMode?.mode,view]);
   const canEditCloud = !isCloudMode || cloudAuth?.workspace?.role === "owner" || cloudAuth?.workspace?.role === "admin" ||
     profiles.some((profile) => profile.permission === "edit") || team?.folders.some((folder) => folder.permission === "edit") === true;
   const canManageCloudFolders = cloudAuth?.workspace?.role === "owner" || cloudAuth?.workspace?.role === "admin";
@@ -2009,6 +2064,7 @@ function App() {
 
   const filtered = useMemo(() => {
     const matched = profiles.filter((p) => {
+      if (!isCloudMode && !matchesSaveScope(saveScope, saveStates[p.id]?.cloudSaved)) return false;
       if (group !== "all" && p.group !== group) return false;
       if (q) {
         const needle = q.toLowerCase();
@@ -2032,12 +2088,12 @@ function App() {
       if (left > right) return sort.dir;
       return a.id.localeCompare(b.id);
     });
-  }, [profiles, group, q, sort, numbering]);
+  }, [profiles, group, q, sort, numbering, isCloudMode, saveScope, saveStates]);
 
   const profilePageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const visibleProfilePage = Math.min(profilePage, profilePageCount - 1);
   const visibleProfiles = filtered.slice(visibleProfilePage * pageSize, (visibleProfilePage + 1) * pageSize);
-  useEffect(() => setProfilePage(0), [q, group, pageSize]);
+  useEffect(() => setProfilePage(0), [q, group, pageSize, saveScope]);
 
   const editSerial = editId ? profiles.find((profile) => profile.id === editId)?.serial ?? null : null;
   const editRunning = editId ? profiles.find((profile) => profile.id === editId)?.running === true : false;
@@ -2124,7 +2180,7 @@ function App() {
   const selectedFilteredCount = filtered.filter((p) => selected.has(p.id)).length;
   const selectedOutsideFilter = selected.size - selectedFilteredCount;
   const allFilteredSelected = filtered.length > 0 && selectedFilteredCount === filtered.length && selectedOutsideFilter === 0;
-  const selectionScope = `${filtered.length.toLocaleString()} ${q ? "matching profiles" : "profiles"}${group === "all" ? "" : ` in “${group}”`}`;
+  const selectionScope = `${filtered.length.toLocaleString()} 个${q ? "匹配" : ""}账号${group === "all" ? "" : `（${group}）`}`;
   const selectAllFiltered = () => setSelected(new Set(filtered.map((p) => p.id)));
   const toggleAll = () =>
     setSelected((s) => {
@@ -3007,7 +3063,7 @@ function App() {
 
   return (
     <div
-      className="app"
+      className={`app compact-shell${!isCloudMode ? " original-shell" : ""}`}
       onDragOver={(e) => { e.preventDefault(); if (isCloudMode) return; if (!dragging) setDragging(true); }}
       onDragLeave={(e) => { e.preventDefault(); if (isCloudMode) return; if (e.currentTarget === e.target) setDragging(false); }}
       onDrop={(e) => {
@@ -3024,9 +3080,31 @@ function App() {
         </div>
       )}
 
-      <aside className={`sidebar${sidebarCollapsed || railForced ? " collapsed" : ""}`}>
+      <header className="command-bar">
+        <div className="command-brand"><AliasLoop /><div><strong>多账号浏览器</strong><span>{isCloudMode ? "团队工作区" : "本地工作区"} · {appVersion || "正在连接"}</span></div></div>
+        <div className="command-summary"><strong>{profiles.length}</strong> 个账号 <span>·</span> <strong>{runningCount}</strong> 个运行中</div>
+        <div className="command-actions">
+          <button className="btn primary" disabled={!canEditCloud} onClick={openCreate}><Icon name="plus" />新建账号</button>
+          <button className="btn" disabled={!canEditCloud} onClick={openBulk}><Icon name="fileImport" />导入账号</button>
+          <button className="btn" aria-expanded={toolsOpen} aria-controls="workspace-tools" onClick={() => setToolsOpen(!toolsOpen)}>分组与更多<Icon name="chevronDown" className="sm" /></button>
+        </div>
+      </header>
+      <nav className="workspace-tabs" aria-label="工作区页面">
+        <button className="workspace-tab" aria-current={!activeTool && view === "profiles" ? "page" : undefined} onClick={() => navigateView("profiles")}>账号列表</button>
+        {!isCloudMode && LOCAL_TOOLS.slice(0,2).reverse().map(tool => <button key={tool.path} className="workspace-tab" aria-current={activeTool === tool.path ? "page" : undefined} onClick={() => openTool(tool.path)}>{tool.label}</button>)}
+        {!appMode?.legacyRemote && <>
+          <button className="workspace-tab" aria-current={!activeTool && view === "proxies" ? "page" : undefined} onClick={() => navigateView("proxies")}>代理</button>
+          <button className="workspace-tab" aria-current={!activeTool && view === "trash" ? "page" : undefined} onClick={() => navigateView("trash")}>回收站</button>
+        </>}
+        <button className="workspace-tab" aria-current={!activeTool && view === "scripts" ? "page" : undefined} onClick={() => navigateView("scripts")}>脚本</button>
+        <button className="workspace-tab" aria-current={!activeTool && view === "extensions" ? "page" : undefined} onClick={() => { setExtErr(null); navigateView("extensions"); }}>扩展管理</button>
+        <button className="workspace-tab" aria-current={!activeTool && view === "settings" ? "page" : undefined} onClick={() => { navigateView("settings"); openAccountSettings(); }}>设置</button>
+      </nav>
+      {toolsOpen && <button className="tools-scrim" aria-label="收起分组与更多" onClick={() => setToolsOpen(false)} />}
+      <aside id="workspace-tools" aria-label="分组与更多工具" className="sidebar workspace-tools-menu" hidden={!toolsOpen}>
+        <button className="btn tools-dismiss" onClick={() => setToolsOpen(false)}>收起工具 <Icon name="close" className="sm" /></button>
         {/* A too-narrow window forces the rail; the toggle would be a no-op. */}
-        {!railForced && (
+        {false && (
           <button
             type="button"
             className="rail-toggle tip"
@@ -3039,88 +3117,89 @@ function App() {
           </button>
         )}
         <div className="brandrow">
-          <div className="brand"><AliasLoop />AliasMode</div>
+          <div className="brand"><AliasLoop />本地账号浏览器</div>
           {appVersion && <span className="appversion" title={appVersion}>{appVersion}</span>}
         </div>
         <div className="newrow">
-          <button className="btn primary newbtn" data-tip="New profile" title="New profile" disabled={!canEditCloud} onClick={openCreate}>
-            <Icon name="plus" /><span className="navlabel">New Profile</span>
+          <button className="btn primary newbtn" data-tip="新建账号" title="新建账号" disabled={!canEditCloud} onClick={openCreate}>
+            <Icon name="plus" /><span className="navlabel">新建账号</span>
           </button>
           <button
             className="btn importbtn tip"
-            data-tip="Import profiles"
-            aria-label="Import profiles"
+            data-tip="导入账号"
+            aria-label="导入账号"
             disabled={!canEditCloud}
             title="Import profiles from AdsPower, GoLogin, Multilogin, Donut, and other readable exports"
             onClick={openBulk}
-          ><Icon name="fileImport" /><span className="navlabel">Import profiles</span></button>
+          ><Icon name="fileImport" /><span className="navlabel">导入账号</span></button>
         </div>
 
         <nav className="sidenav" aria-label="Sections">
+          {!isCloudMode && LOCAL_TOOLS.map(tool => <button key={tool.path} className="navitem" onClick={() => openTool(tool.path)}><Icon name="fileImport" /><span className="navlabel">{tool.label}</span></button>)}
           <button
             type="button"
             className={`navitem${view === "profiles" && group === "all" ? " active" : ""}`}
-            data-tip="All profiles"
-            title="All profiles"
-            onClick={() => { setView("profiles"); setGroup("all"); }}
+            data-tip="全部账号"
+            title="全部账号"
+            onClick={() => { navigateView("profiles"); setGroup("all"); }}
           >
-            <Icon name="profiles" /><span className="navlabel">All profiles</span>
+            <Icon name="profiles" /><span className="navlabel">全部账号</span>
             <span className="cnt">{profiles.length}</span>
           </button>
           {!appMode?.legacyRemote && <>
-            <button type="button" className={`navitem${view === "proxies" ? " active" : ""}`} data-tip="Proxies" title="Proxies" onClick={() => setView("proxies")}>
-              <Icon name="activity" /><span className="navlabel">Proxies</span>
+            <button type="button" className={`navitem${view === "proxies" ? " active" : ""}`} data-tip="代理" title="代理" onClick={() => navigateView("proxies")}>
+              <Icon name="activity" /><span className="navlabel">代理</span>
             </button>
-            <button type="button" className={`navitem${view === "trash" ? " active" : ""}`} data-tip="Trash" title="Trash" onClick={() => setView("trash")}>
-              <Icon name="trash" /><span className="navlabel">Trash</span>
+            <button type="button" className={`navitem${view === "trash" ? " active" : ""}`} data-tip="回收站" title="回收站" onClick={() => navigateView("trash")}>
+              <Icon name="trash" /><span className="navlabel">回收站</span>
             </button>
           </>}
           <button
             type="button"
             className={`navitem${view === "scripts" ? " active" : ""}`}
-            data-tip="Scripts"
-            title="Scripts"
-            onClick={() => setView("scripts")}
+            data-tip="脚本"
+            title="脚本"
+            onClick={() => navigateView("scripts")}
           >
-            <Icon name="file" /><span className="navlabel">Scripts</span>
+            <Icon name="file" /><span className="navlabel">脚本</span>
           </button>
           <button
             type="button"
             className={`navitem${view === "extensions" ? " active" : ""}`}
-            data-tip="Manage extensions"
-            title="Manage extensions"
-            onClick={() => { setExtErr(null); setView("extensions"); }}
+            data-tip="扩展管理"
+            title="扩展管理"
+            onClick={() => { setExtErr(null); navigateView("extensions"); }}
           >
-            <Icon name="puzzle" /><span className="navlabel">Manage extensions</span>
+            <Icon name="puzzle" /><span className="navlabel">扩展管理</span>
             {extensions.length > 0 && <span className="cnt">{extensions.length}</span>}
           </button>
           <button
             type="button"
             className="navitem"
-            title="View detailed logs"
+            title="查看详细日志"
             onClick={() => {
               setLogErr(null);
               setLogView(null);
               fetchLogs().then(setLogView).catch((e) => setLogErr(e instanceof Error ? e.message : String(e)));
             }}
-          ><Icon name="logs" /><span className="navlabel">Logs</span></button>
+          ><Icon name="logs" /><span className="navlabel">日志</span></button>
         </nav>
 
         <div className="sidesection">
           <button className="sidehead" onClick={() => setGroupsOpen((o) => !o)}>
             <span className={`chev${groupsOpen ? " open" : ""}`}><Icon name="chevronRight" className="sm" /></span>
-            <span>{isCloudMode ? "Folders" : "Groups"}</span>
+            <span>{isCloudMode ? "文件夹" : "分组"}</span>
             <span className="grow" />
             <span className="cnt">{existingGroups.length}</span>
           </button>
           {groupsOpen && <>
             <div className="folders">
-            {existingGroups.length === 0 && <div className="folders-empty">No {isCloudMode ? "folders" : "groups"} yet</div>}
+            {existingGroups.length === 0 && <div className="folders-empty">暂无{isCloudMode ? "文件夹" : "分组"}</div>}
             {existingGroups.map((g) => (
               <div
                 key={g}
                 className={`folder${view === "profiles" && group === g ? " active" : ""}`}
-                onClick={() => { if (renaming !== g) { setView("profiles"); setGroup(g); } }}
+                onClick={() => { if (renaming !== g) { navigateView("profiles"); setGroup(g); } }}
               >
                 {renaming === g ? (
                   <input
@@ -3139,12 +3218,12 @@ function App() {
                     {(canEditGroup(g) || (isCloudMode && canManageCloudFolders)) && (
                       <span className="gactions">
                         {canEditGroup(g) && (
-                          <button title={isCloudMode ? "Rename folder" : "Rename group"} onClick={(e) => { e.stopPropagation(); startRename(g); }}>
+                          <button title={isCloudMode ? "重命名文件夹" : "重命名分组"} onClick={(e) => { e.stopPropagation(); startRename(g); }}>
                             <Icon name="edit" className="sm" />
                           </button>
                         )}
                         {(!isCloudMode || canManageCloudFolders) && (
-                          <button className="danger" title={isCloudMode ? "Delete folder" : "Delete group"} onClick={(e) => { e.stopPropagation(); removeGroup(g); }}>
+                          <button className="danger" title={isCloudMode ? "删除文件夹" : "删除分组"} onClick={(e) => { e.stopPropagation(); removeGroup(g); }}>
                             <Icon name="trash" className="sm" />
                           </button>
                         )}
@@ -3160,7 +3239,7 @@ function App() {
               <div className="newgroup">
                 <input
                   autoFocus
-                  aria-label={isCloudMode ? "New folder name" : "New group name"}
+                  aria-label={isCloudMode ? "新文件夹名称" : "新分组名称"}
                   value={sidebarGroupName}
                   onChange={(event) => setSidebarGroupName(event.target.value)}
                   onKeyDown={(event) => {
@@ -3168,12 +3247,12 @@ function App() {
                     else if (event.key === "Escape") { setAddingGroup(false); setSidebarGroupName(""); }
                   }}
                 />
-                <button type="button" title="Create" onClick={() => void createSidebarGroup()}><Icon name="check" className="sm" /></button>
-                <button type="button" title="Cancel" onClick={() => { setAddingGroup(false); setSidebarGroupName(""); }}><Icon name="close" className="sm" /></button>
+                <button type="button" title="创建" onClick={() => void createSidebarGroup()}><Icon name="check" className="sm" /></button>
+                <button type="button" title="取消" onClick={() => { setAddingGroup(false); setSidebarGroupName(""); }}><Icon name="close" className="sm" /></button>
               </div>
             ) : (
               <button className="newgroup" type="button" disabled={!canEditCloud} onClick={() => setAddingGroup(true)}>
-                <Icon name="plus" className="sm" />{isCloudMode ? "New folder" : "New group"}
+                <Icon name="plus" className="sm" />{isCloudMode ? "新建文件夹" : "新建分组"}
               </button>
             )}
           </>}
@@ -3185,13 +3264,13 @@ function App() {
             href="https://t.me/aliasmode"
             target="_blank"
             rel="noreferrer"
-            data-tip="Support"
+            data-tip="帮助与支持"
             title="Support — AliasMode Telegram group"
           >
-            <Icon name="help" /><span className="navlabel">Support</span>
+            <Icon name="help" /><span className="navlabel">帮助与支持</span>
           </a>
-          <button type="button" className={`navitem${view === "settings" ? " active" : ""}`} data-tip="Settings" title="Settings" onClick={openAccountSettings}>
-            <Icon name="settings" /><span className="navlabel">Settings</span>
+          <button type="button" className={`navitem${view === "settings" ? " active" : ""}`} data-tip="设置" title="设置" onClick={() => { navigateView("settings"); openAccountSettings(); }}>
+            <Icon name="settings" /><span className="navlabel">设置</span>
           </button>
           <div className="sidecredit">
             {/* Only the name is a link, and it points at its owner: "Developed by
@@ -3222,17 +3301,24 @@ function App() {
         {modeErr && <div className="mode-error" role="alert">{modeErr}</div>}
       </aside>
 
-      <div className="main">
+      <div className="main" data-page={activeTool ? "tool" : view}>
+      {!isCloudMode && <AccountHome profiles={profiles} groups={existingGroups} onChanged={load} onCreate={openCreate} onEdit={openEdit} onTool={openTool} onManage={()=>navigateView("manage")} onSettings={openHomeSetting} />}
+      {!isCloudMode && <LocalToolPanels active={activeTool} opened={openedTools} onNavigate={openTool} showSharedHome={false} sharedSection={sharedSection} sharedProfile={sharedProfile} onSharedSection={setSharedSection} onExtensions={()=>{setExtErr(null);void reloadExtensions();navigateView("extensions")}} refreshKey={JSON.stringify([profiles.map(p=>[p.id,p.name]),extensions.map(e=>[e.id,e.name])])} />}
+      {!isCloudMode && <div className="home-settings-grid">
+       <section className="home-settings-card"><h2>常用设置</h2>{[['shared','共用收藏','所有环境共用，集中整理收藏夹'],['startup','账号启动网页','按账号保存打开时使用的网址'],['extensions','扩展范围','管理扩展文件与适用账号']].map(([key,title,description])=><button key={key} onClick={()=>openHomeSetting(key!)}><span><strong>{title}</strong><small>{description}</small></span><span aria-hidden="true">›</span></button>)}</section>
+       <section className="home-settings-card"><h2>更多工具</h2><div className="home-tool-links">{[['proxy','代理设置'],['transfer','数据迁移'],['trash','回收站'],['scripts','脚本管理'],['logs','分组与日志'],['settings','设置中心']].map(([key,title])=><button key={key} onClick={()=>openHomeSetting(key!)}>{title}<span aria-hidden="true">›</span></button>)}</div><p>本机与云端分别保存；已有备份不代表最新变化已上传。</p></section>
+      </div>}
       <header className="pagehead">
-        <h1>{PAGE_TITLES[view]}</h1>
-        {view === "profiles" && (
+        <h1>{activeTool ? LOCAL_TOOLS.find(tool => tool.path === activeTool)?.label : PAGE_TITLES[view]}</h1>
+        {!isCloudMode&&!activeTool&&view!=="profiles"&&<button className="btn" onClick={()=>navigateView('profiles')}>收起管理面板</button>}
+        {!activeTool && (view === "profiles" || view === "manage") && (
           <span className="pagesub">
-            {filtered.length === profiles.length ? `${profiles.length} total` : `${filtered.length} of ${profiles.length}`}
+            {filtered.length === profiles.length ? `共 ${profiles.length} 个` : `${filtered.length} / ${profiles.length} 个`}
           </span>
         )}
         <span className="spacer" />
         <div className="headactions">
-          {view === "profiles" && <>
+          {!activeTool && (view === "profiles" || view === "manage") && <>
           {/* Health snapshots are pushed by automation workers through the hub, so
               in Local mode this list is always empty (see ui.ts: the local roster
               returns healthSources: []). Show the control only when something
@@ -3257,8 +3343,8 @@ function App() {
           <button
             type="button"
             className="iconbtn tip"
-            data-tip="Refresh"
-            aria-label="Refresh profiles"
+            data-tip="刷新"
+            aria-label="刷新账号列表"
             disabled={refreshing}
             onClick={() => void refreshRoster()}
           ><Icon name="refresh" /></button>
@@ -3266,13 +3352,13 @@ function App() {
             <button
               type="button"
               className={`iconbtn tip${colsOpen ? " on" : ""}`}
-              data-tip="Columns"
-              aria-label="Choose visible columns"
+              data-tip="列设置"
+              aria-label="选择显示的列"
               onClick={() => setColsOpen((o) => !o)}
             ><Icon name="columns" /></button>
             {colsOpen && (
               <div className="popover below-right">
-                <div className="pop-head">Visible columns</div>
+                <div className="pop-head">显示的列</div>
                 {COLUMNS.map((column) => (
                   <label className="pop-item" key={column.key}>
                     <input type="checkbox" checked={columnVisible(column.key)} onChange={() => toggleColumn(column.key)} />
@@ -3286,14 +3372,14 @@ function App() {
           <button
             className="account-button"
             type="button"
-            aria-label="Open Account and Settings"
-            title="Account & Settings"
-            onClick={openAccountSettings}
+            aria-label="打开账号与设置"
+            title="账号与设置"
+            onClick={() => { navigateView("settings"); openAccountSettings(); }}
           >
             <span className="avatar"><Icon name="user" /></span>
             <span className="who">
-              <b>{isCloudMode ? cloudAuth?.user?.email ?? "Cloud account" : "Local workspace"}</b>
-              <span>{isCloudMode ? cloudAuth?.workspace?.role ?? "member" : "No account"}</span>
+              <b>{isCloudMode ? cloudAuth?.user?.email ?? "云端账号" : "本地工作区"}</b>
+              <span>{isCloudMode ? cloudAuth?.workspace?.role ?? "member" : "无需登录"}</span>
             </span>
             <Icon name="chevronRight" className="sm" />
           </button>
@@ -3357,44 +3443,60 @@ function App() {
         </div>
       )}
 
+      <div className="workspace-body" hidden={!isCloudMode && (!!activeTool || view === "profiles")}>
       {!appMode?.legacyRemote && <>
         <ProxiesPage key={`proxies:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`}
           active={view === "proxies"} groups={[...(isCloudMode ? [] : [""]), ...groups.slice(1)]} onChanged={load} />
         <TrashPage key={`trash:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`}
           active={view === "trash"} onChanged={load} />
       </>}
-      {view === "profiles" ? (
+      {view === "profiles" || view === "manage" ? (
       <div className="workspace">
+        {!isCloudMode && <div className="account-save-filter">
+          <div className="account-save-tabs" role="group" aria-label="按保存位置筛选">
+            {([{key:'all',label:'全部'},{key:'local',label:'仅本地'},{key:'cloud',label:'云端已保存'},{key:'unknown',label:'待核对'}] as const).map(item=>{
+              const count=profiles.filter(p=>matchesSaveScope(item.key,saveStates[p.id]?.cloudSaved)).length;
+              return <button type="button" key={item.key} aria-pressed={saveScope===item.key} onClick={()=>{
+                setSaveScope(item.key);setSelected(new Set());
+                try {localStorage.setItem('account-browser.save-scope',item.key);}catch{}
+              }}>{item.label}<span>{count}</span></button>;
+            })}
+          </div>
+          <p>环境在本机运行；云端已保存表示有备份，不代表本机最新变化已上传。
+            {profiles.some(p=>saveStates[p.id]?.cloudSaved==null)&&<span> 部分云端状态待核对，可在「待核对」查看。</span>}
+          </p>
+        </div>}
         <div className="filterbar">
           <select
             className="select group-filter"
-            aria-label={isCloudMode ? "Folder filter" : "Group filter"}
+            aria-label={isCloudMode ? "按文件夹筛选" : "按分组筛选"}
             value={group}
             onChange={(e) => setGroup(e.target.value)}
           >
-            <option value="all">All {isCloudMode ? "folders" : "groups"}</option>
+            <option value="all">全部{isCloudMode ? "文件夹" : "分组"}</option>
             {existingGroups.map((g) => <option key={g} value={g}>{g}</option>)}
           </select>
           <div className="searchfield">
             <Icon name="search" className="sm" />
             <input
               className="input search"
-              placeholder="Search by No., id, name or tag…"
-              aria-label="Search profiles"
+              placeholder="按编号、标识、名称或标签搜索…"
+              aria-label="搜索账号"
               value={q}
               onChange={(e) => setQ(e.target.value)}
             />
-            {q && <button type="button" className="clear" aria-label="Clear search" onClick={() => setQ("")}><Icon name="close" className="sm" /></button>}
+            {q && <button type="button" className="clear" aria-label="清空搜索" onClick={() => setQ("")}><Icon name="close" className="sm" /></button>}
           </div>
         </div>
 
+        {selectedOutsideFilter > 0 && <div className="selection-warning" role="status">已选账号中有 {selectedOutsideFilter} 个不在当前筛选内；批量操作仍会包含它们。<button className="btn ghost" onClick={() => setSelected(new Set(filtered.filter(p => selected.has(p.id)).map(p => p.id)))}>仅保留当前筛选内的选择</button></div>}
         {filtered.length > 0 && (
           <div className="toolbar" role="status">
             <button type="button" className="btn" disabled={deleting || allFilteredSelected} onClick={selectAllFiltered}>
-              {allFilteredSelected ? `All ${selectionScope} selected` : `Select all ${selectionScope}`}
+              {allFilteredSelected ? `已选择全部 ${selectionScope}` : `选择全部 ${selectionScope}`}
             </button>
-            <span className="muted">{deleting ? "Moving selected profiles…" : "Across all pages"}</span>
-            {!allFilteredSelected && selectedOutsideFilter > 0 && <span className="muted">This replaces your selection, excluding {selectedOutsideFilter} outside this view.</span>}
+            <span className="muted">{deleting ? "正在移动所选账号…" : "包含所有分页"}</span>
+            {!allFilteredSelected && selectedOutsideFilter > 0 && <span className="muted">重新全选将排除当前筛选外的 {selectedOutsideFilter} 个账号。</span>}
           </div>
         )}
 
@@ -3404,14 +3506,14 @@ function App() {
         <div className="toolbar active">
           <span className="selcount">
             <Icon name="check" className="sm" />
-            {selected.size} selected
+            已选 {selected.size} 个
           </span>
-          <button type="button" className="btn ghost" aria-label="Clear selection" onClick={() => setSelected(new Set())}>Clear selection</button>
-          <button className="btn primary tip" data-tip="Open selected browsers" disabled={!selected.size} onClick={openSelected}>
-            <Icon name="play" className="sm" />Open
+          <button type="button" className="btn ghost" aria-label="取消选择" onClick={() => setSelected(new Set())}>取消选择</button>
+          <button className="btn primary tip" data-tip="打开所选账号" disabled={!selected.size} onClick={openSelected}>
+            <Icon name="play" className="sm" />打开
           </button>
-          <button className="btn solid-danger tip" data-tip="Close selected browsers" disabled={!selected.size} onClick={closeSelected}>
-            <Icon name="power" className="sm" />Close
+          <button className="btn solid-danger tip" data-tip="关闭所选账号" disabled={!selected.size} onClick={closeSelected}>
+            <Icon name="power" className="sm" />关闭
           </button>
           {(!isCloudMode || selectedEditable) && <>
           <button
@@ -3421,7 +3523,7 @@ function App() {
               setScriptRunProfiles(profiles.filter((profile) => selected.has(profile.id)));
               setScriptRunOpen(true);
             }}
-          ><Icon name="play" className="sm" />Run script</button>
+          ><Icon name="play" className="sm" />运行脚本</button>
           <span className="vsep" />
           {!isCloudMode && selectedMobileCount > 0 && (
             <button className="btn warn" onClick={convertSelectedMobile}>
@@ -3430,65 +3532,65 @@ function App() {
           )}
           {/* Export and file edits work in Cloud; mobile conversion remains Local-only. */}
           <div className="menuwrap" ref={exportRef}>
-            <button className="btn tip" data-tip="Export selected profiles" disabled={!selected.size || !!exportProgress} onClick={() => setExportOpen((o) => !o)}>
-              <Icon name="export" className="sm" />Export<Icon name="chevronDown" className="sm" />
+            <button className="btn tip" data-tip="导出所选账号" disabled={!selected.size || !!exportProgress} onClick={() => setExportOpen((o) => !o)}>
+              <Icon name="export" className="sm" />导出<Icon name="chevronDown" className="sm" />
             </button>
             {exportOpen && selected.size > 0 && !exportProgress && (
               <div className="exportmenu popover below-left" onMouseLeave={() => setExportOpen(false)}>
-                <button className="pop-item" onClick={() => exportSelected("csv")}><Icon name="file" className="sm" />Export as CSV (credentials)</button>
-                <button className="pop-item" onClick={() => exportSelected("txt")}><Icon name="file" className="sm" />Export as .txt (full profile)</button>
-                <button className="pop-item" onClick={() => exportSelected("xlsx")}><Icon name="file" className="sm" />Export as Excel (full profile)</button>
+                <button className="pop-item" onClick={() => exportSelected("csv")}><Icon name="file" className="sm" />导出登录资料（逗号分隔表格）</button>
+                <button className="pop-item" onClick={() => exportSelected("txt")}><Icon name="file" className="sm" />导出完整资料（文本文件）</button>
+                <button className="pop-item" onClick={() => exportSelected("xlsx")}><Icon name="file" className="sm" />导出完整资料（电子表格）</button>
               </div>
             )}
           </div>
-          <button className="btn tip" data-tip="Export → edit → re-upload" disabled={!selected.size || !!exportProgress} onClick={openUpdate} title="Export → edit → re-upload to change credentials in bulk">
-            <Icon name="edit" className="sm" />Edit from file
+          <button className="btn tip" data-tip="导出后修改，再上传文件" disabled={!selected.size || !!exportProgress} onClick={openUpdate} title="导出后修改并重新上传，批量更新登录资料">
+            <Icon name="edit" className="sm" />通过文件批量修改
           </button>
           <span className="vsep" />
           <div className="movewrap">
             {newMode ? (
-              <input className="input" autoFocus placeholder="new group name" value={newGroup} onChange={(e) => setNewGroup(e.target.value)} />
+              <input className="input" autoFocus placeholder="新分组名称" value={newGroup} onChange={(e) => setNewGroup(e.target.value)} />
             ) : (
               <select
                 className="select move-group"
-                aria-label="Move to group"
-                title={moveTarget || "Choose group"}
+                aria-label="移动到分组"
+                title={moveTarget || "选择分组"}
                 disabled={!selected.size}
                 value={moveTarget}
                 onChange={(e) => (e.target.value === "__new__" ? setNewMode(true) : setMoveTarget(e.target.value))}
               >
-                <option value="">Move to…</option>
+                <option value="">移动到…</option>
                 {editableGroups.map((g) => (
                   <option key={g} value={g}>{g}</option>
                 ))}
-                <option value="__new__">+ new group…</option>
+                <option value="__new__">+ 新建分组…</option>
               </select>
             )}
             {newMode && (
-              <button className="btn ghost" onClick={() => { setNewMode(false); setNewGroup(""); }}>cancel</button>
+              <button className="btn ghost" onClick={() => { setNewMode(false); setNewGroup(""); }}>取消</button>
             )}
             <button className="btn accent" disabled={!selected.size || (newMode ? !newGroup.trim() : !moveTarget)} onClick={moveSelected}>
-              <Icon name="move" className="sm" />Move
+              <Icon name="move" className="sm" />移动
             </button>
           </div>
           {!isCloudMode && extensions.length > 0 && selectedProfilesSupportChromeExtensions && (
             <>
               <span className="vsep" />
               <div className="extctl">
-                <span className="extctl-lbl"><Icon name="puzzle" className="sm" />Extension</span>
-                <select className="select extctl-sel" aria-label="Extension for bulk assignment" disabled={!selected.size} value={bulkExt} onChange={(e) => setBulkExt(e.target.value)}>
-                  <option value="">choose…</option>
+                <span className="extctl-lbl"><Icon name="puzzle" className="sm" />扩展</span>
+                <select className="select extctl-sel" aria-label="批量分配的扩展" disabled={!selected.size} value={bulkExt} onChange={(e) => setBulkExt(e.target.value)}>
+                  <option value="">请选择…</option>
                   {extensions.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
                 </select>
-                <button className="btn xs" disabled={!selected.size || !bulkExt} onClick={() => bulkAssignExt("add")}>Add</button>
-                <button className="btn xs" disabled={!selected.size || !bulkExt} onClick={() => bulkAssignExt("remove")}>Remove</button>
+                <button className="btn xs" disabled={!selected.size || !bulkExt} onClick={() => bulkAssignExt("add")}>添加</button>
+                <button className="btn xs" disabled={!selected.size || !bulkExt} onClick={() => bulkAssignExt("remove")}>移除</button>
               </div>
             </>
           )}
           <span className="spacer" />
           {(!isCloudMode || selectedEditable) && (
-            <button className="btn danger tip" data-tip={appMode?.legacyRemote ? "Delete selected profiles" : "Move selected profiles to Trash"} disabled={!selected.size || deleting} onClick={deleteSelected}>
-              <Icon name="trash" className="sm" />{deleting ? "Processing…" : appMode?.legacyRemote ? "Delete" : `Move ${selected.size.toLocaleString()} to Trash`}
+            <button className="btn danger tip" data-tip={appMode?.legacyRemote ? "Delete selected profiles" : "将所选账号移入回收站"} disabled={!selected.size || deleting} onClick={deleteSelected}>
+              <Icon name="trash" className="sm" />{deleting ? "Processing…" : appMode?.legacyRemote ? "Delete" : `移入回收站（${selected.size.toLocaleString()}）`}
             </button>
           )}
           </>}
@@ -3503,7 +3605,7 @@ function App() {
             <thead>
               <tr>
                 <th className="chk" style={{ width: CHECKBOX_COLUMN_WIDTH }}>
-                  <input type="checkbox" aria-label="Select all visible profiles" checked={allVisibleSelected} onChange={toggleAll} />
+                  <input type="checkbox" aria-label="选择本页全部账号" checked={allVisibleSelected} onChange={toggleAll} />
                 </th>
                 {shownColumns.map(columnHead)}
               </tr>
@@ -3521,7 +3623,7 @@ function App() {
                 return (
                 <tr key={p.id} className={`${p.running ? "running" : ""}${selected.has(p.id) ? " selected" : ""}`}>
                   <td className="chk">
-                    <input type="checkbox" aria-label={`Select ${p.name}`} checked={selected.has(p.id)} onChange={() => toggle(p.id)} />
+                    <input type="checkbox" aria-label={`选择 ${p.name}`} checked={selected.has(p.id)} onChange={() => toggle(p.id)} />
                   </td>
                   {columnVisible("no") && (
                     <td className="col-no">
@@ -3532,6 +3634,10 @@ function App() {
                     <td className="col-name" title={`${p.name}\n${p.id}`}>
                       <span className="name-cell">
                         <span className="n">{p.name}<FingerprintBadge p={p} /></span>
+                        {!isCloudMode && <span className={`account-save-badge ${saveStates[p.id]?.cloudSaved===true?'saved':''}`}
+                          title={saveStates[p.id]?.cloudSaved===true?`云端已有备份${saveStates[p.id]?.cloudBackupAt?' · '+new Date(saveStates[p.id]!.cloudBackupAt!).toLocaleString():''}；本机最近变化可能尚未上传`:saveStates[p.id]?.cloudSaved===false?'本机存在此环境，云端尚无已发布版本':'暂未取得云端状态，不会据此认定未保存'}>
+                          {saveStates[p.id]?.cloudSaved===true?'本地 · 云端已保存':saveStates[p.id]?.cloudSaved===false?'仅本地':'本地 · 云端待核对'}
+                        </span>}
                         <span className="sub">
                           {p.id}
                           <span title={p.engine === "firefox" ? "Native Firefox profile · no CDP, PDF, or Chrome extensions" : "CloakBrowser · CDP, PDF, and Chrome extensions"}>
@@ -3581,7 +3687,7 @@ function App() {
                           </button>
                         )}
                         {canEditRow && (
-                          <button className="iconbtn tip" data-tip="Edit profile" aria-label={`Edit ${p.name}`} onClick={() => openEdit(p.id)}>
+                          <button className="iconbtn tip" data-tip="编辑账号" aria-label={`编辑 ${p.name}`} onClick={() => openEdit(p.id)}>
                             <Icon name="edit" className="sm" />
                           </button>
                         )}
@@ -3603,7 +3709,7 @@ function App() {
                               ><Icon name="raise" className="sm" /></button>
                             </>}
                             <button className="btn sm solid-danger" aria-label={`Close ${p.name}`} disabled={busy[p.id]} onClick={() => act(p.id, closeProfile)}>
-                              <Icon name="power" className="sm" />Close
+                              <Icon name="power" className="sm" />关闭
                             </button>
                           </>
                         ) : p.mobilePersona ? (
@@ -3625,22 +3731,22 @@ function App() {
                             </button>
                             <button
                               className="btn sm primary"
-                              aria-label={`Open ${p.name}`}
+                              aria-label={`打开 ${p.name}`}
                               disabled={busy[p.id]}
                               onClick={() => act(p.id, openProfile)}
                             >
-                              <Icon name="play" className="sm" />Open
+                              <Icon name="play" className="sm" />打开
                             </button>
                           </>
                         ) : (
                           <button
                             className="btn sm primary"
-                            aria-label={`Open ${p.name}`}
+                            aria-label={`打开 ${p.name}`}
                             title={p.lockedBy ? `Open — session writer: ${p.lockedBy}; this browser will not save its session back` : undefined}
                             disabled={busy[p.id]}
                             onClick={() => act(p.id, openProfile)}
                           >
-                            <Icon name="play" className="sm" />Open
+                            <Icon name="play" className="sm" />打开
                           </button>
                         )}
                       </span>
@@ -3656,18 +3762,18 @@ function App() {
                       <span className="glyph"><Icon name="profiles" /></span>
                       {profiles.length === 0 ? (
                         <>
-                          <b>No profiles yet</b>
-                          <p>Create a profile or import a readable export from another browser.</p>
+                          <b>暂无账号</b>
+                          <p>新建一个账号，或导入其他浏览器导出的账号文件。</p>
                           <div className="empty-actions">
-                            <button className="btn primary" disabled={!canEditCloud} onClick={openCreate}><Icon name="plus" className="sm" />New Profile</button>
-                            <button className="btn" disabled={!canEditCloud} onClick={openBulk}><Icon name="fileImport" className="sm" />Import profiles</button>
+                            <button className="btn primary" disabled={!canEditCloud} onClick={openCreate}><Icon name="plus" className="sm" />新建账号</button>
+                            <button className="btn" disabled={!canEditCloud} onClick={openBulk}><Icon name="fileImport" className="sm" />导入账号</button>
                           </div>
                         </>
                       ) : (
                         <>
-                          <b>No matches</b>
-                          <p>No profiles match the current filters.</p>
-                          <button className="btn" onClick={() => { setQ(""); setGroup("all"); }}>Clear filters</button>
+                          <b>没有匹配的账号</b>
+                          <p>当前筛选条件没有匹配账号。</p>
+                          <button className="btn" onClick={() => { setQ(""); setGroup("all"); }}>清空筛选</button>
                         </>
                       )}
                     </div>
@@ -3688,8 +3794,8 @@ function App() {
         )}
 
         <footer className="statusbar">
-          <span className="stat"><b>{profiles.length}</b> profiles</span>
-          <span className="stat"><StatusDot running={runningCount > 0} /><b>{runningCount}</b> running</span>
+          <span className="stat"><b>{profiles.length}</b> 个账号</span>
+          <span className="stat"><StatusDot running={runningCount > 0} /><b>{runningCount}</b> 个运行中</span>
           {diag && (
             <span className="diag" onClick={() => setShowDiag((s) => !s)}>
               Diagnose · last {diagWhen}
@@ -3700,20 +3806,20 @@ function App() {
             <button
               type="button"
               className="iconbtn"
-              aria-label="Previous page"
+              aria-label="上一页"
               disabled={visibleProfilePage === 0}
               onClick={() => setProfilePage(visibleProfilePage - 1)}
             ><Icon name="chevronLeft" className="sm" /></button>
-            <span className="page-of">Page <b>{visibleProfilePage + 1}</b> / {profilePageCount}</span>
+            <span className="page-of">第 <b>{visibleProfilePage + 1}</b> / {profilePageCount}</span>
             <button
               type="button"
               className="iconbtn"
-              aria-label="Next page"
+              aria-label="下一页"
               disabled={visibleProfilePage + 1 >= profilePageCount}
               onClick={() => setProfilePage(visibleProfilePage + 1)}
             ><Icon name="chevronRight" className="sm" /></button>
-            <select className="select" aria-label="Rows per page" value={pageSize} onChange={(e) => applyPageSize(Number(e.target.value))}>
-              {PAGE_SIZES.map((size) => <option key={size} value={size}>{size} / page</option>)}
+            <select className="select" aria-label="每页数量" value={pageSize} onChange={(e) => applyPageSize(Number(e.target.value))}>
+              {PAGE_SIZES.map((size) => <option key={size} value={size}>{size} / 页</option>)}
             </select>
           </span>
         </footer>
@@ -3723,7 +3829,7 @@ function App() {
       ) : view === "extensions" ? (
       <div className="workspace">
         <div className="settingspage">
-          <h2 className="sect-title">Extensions</h2>
+          <h2 className="sect-title">扩展管理</h2>
           {extErr && <div className="modal-err"><Icon name="alert" className="sm" />{extErr}</div>}
           <section className="settings-card">
             <header><Icon name="puzzle" className="sm" /><h2>Install from Chrome Web Store</h2></header>
@@ -3820,7 +3926,7 @@ function App() {
                   <Icon name="puzzle" className="sm" />
                   <span className="extname">{x.name}</span>
                   <span className="spacer" />
-                  <button className="btn xs danger" onClick={() => doRemoveExtension(x.id, x.name)}>Remove</button>
+                  <button className="btn xs danger" onClick={() => doRemoveExtension(x.id, x.name)}>移除</button>
                 </div>
               ))}
             </div>
@@ -3866,7 +3972,7 @@ function App() {
               <div className="identity-card">
                 <span className="identity-avatar"><Icon name="user" className="lg" /></span>
                 <span className="identity-lines">
-                  <b>{isCloudMode ? cloudAuth?.user?.email ?? "Cloud account" : "Local workspace"}</b>
+                  <b>{isCloudMode ? cloudAuth?.user?.email ?? "云端账号" : "本地工作区"}</b>
                   <span>
                     {isCloudMode
                       ? `${cloudAuth?.workspace?.role ?? "member"} · ${cloudAuth?.workspace?.name ?? "Cloud workspace"}`
@@ -3878,7 +3984,7 @@ function App() {
 <section className="settings-card">
             <header><Icon name="user" className="sm" /><h2>Account</h2></header>
             <div className="card-body">
-            <div className="settings-row"><span>Signed in as</span><strong>{isCloudMode ? cloudAuth?.user?.email ?? "Cloud account" : "Local · no account"}</strong></div>
+            <div className="settings-row"><span>Signed in as</span><strong>{isCloudMode ? cloudAuth?.user?.email ?? "云端账号" : "Local · no account"}</strong></div>
             <div className="settings-row"><span>Profiles stored</span><strong>{profiles.length}</strong></div>
             {isCloudMode && cloudAuth?.authenticated && (
               <button className="btn danger" type="button" disabled={authBusy} onClick={() => void signOut()}>
@@ -4012,7 +4118,7 @@ function App() {
                           const permission = member.grants.find((grant) => grant.folderName === folder.name)?.permission ?? "";
                           return <label key={folder.name}>{folder.name}<select className="select" aria-label={`${folder.name} access for ${member.email}`} value={permission} disabled={teamBusy} onChange={(event) => void runTeamAction(event.target.value ? "grant" : "remove-grant", { folderName: folder.name, accountId: member.accountId, permission: event.target.value })}><option value="">No access</option><option value="view">View</option><option value="edit">Edit</option></select></label>;
                         })}
-                        <button className="btn xs danger" type="button" aria-label={`Remove ${member.email}`} disabled={teamBusy} onClick={() => void runTeamAction("remove-member", { accountId: member.accountId }, `Removed ${member.email}`)}>Remove</button>
+                        <button className="btn xs danger" type="button" aria-label={`Remove ${member.email}`} disabled={teamBusy} onClick={() => void runTeamAction("remove-member", { accountId: member.accountId }, `Removed ${member.email}`)}>移除</button>
                       </div>
                     )}
                   </div>
@@ -4098,7 +4204,7 @@ function App() {
               <header>
                 <Icon name="activity" className="sm" /><h2>Recent diagnostics</h2>
                 <button className="btn xs" type="button" disabled={cloudEventsBusy} onClick={() => void loadCloudEvents()}>
-                  {cloudEventsBusy ? "Loading…" : "Refresh"}
+                  {cloudEventsBusy ? "Loading…" : "刷新"}
                 </button>
               </header>
               <div className="card-body">
@@ -4123,13 +4229,13 @@ function App() {
           {/* Logs are not a Cloud feature — a Local install needs them just as
               much, so this card is the one part of Advanced that always shows. */}
           <section className="settings-card">
-            <header><Icon name="logs" className="sm" /><h2>Logs</h2></header>
+            <header><Icon name="logs" className="sm" /><h2>日志</h2></header>
             <div className="card-body">
               <p>The detailed log records launches, proxy setup and browser lifecycle for this installation.</p>
               <button type="button" className="btn" onClick={() => {
                 setLogErr(null);
                 fetchLogs().then(setLogView).catch((e) => setLogErr(e instanceof Error ? e.message : String(e)));
-              }}><Icon name="logs" className="sm" />View detailed logs</button>
+              }}><Icon name="logs" className="sm" />查看详细日志</button>
               {logErr && <p className="cardnote">Logs: {logErr}</p>}
               {logDir && <p className="cardnote">File: {logDir}</p>}
             </div>
@@ -4141,16 +4247,17 @@ function App() {
         </div>
         <footer className="pagefoot">
           <span className="spacer" />
-          <button className="btn primary" type="button" onClick={() => setView("profiles")}>Done</button>
+          <button className="btn primary" type="button" onClick={() => setView("profiles")}>完成</button>
         </footer>
       </div>
       ) : null}
+      </div>
       </div>
 
       {(logView || logErr) && (
         <div className="modal-backdrop" onClick={() => { setLogView(null); setLogErr(null); }}>
           <div className="modal" role="dialog" aria-modal="true" onClick={(event) => event.stopPropagation()}>
-            <div className="modal-head">Detailed logs<button type="button" className="modal-close" aria-label="Close" onClick={() => { setLogView(null); setLogErr(null); }}><Icon name="close" className="sm" /></button></div>
+            <div className="modal-head">详细日志<button type="button" className="modal-close" aria-label="关闭" onClick={() => { setLogView(null); setLogErr(null); }}><Icon name="close" className="sm" /></button></div>
             <div className="modal-body">
               {logErr && <p className="hint">{logErr}</p>}
               {logView && (
@@ -4159,7 +4266,7 @@ function App() {
                 </pre>
               )}
             </div>
-            <div className="modal-foot"><button className="btn ghost" type="button" onClick={() => { setLogView(null); setLogErr(null); }}>Close</button></div>
+            <div className="modal-foot"><button className="btn ghost" type="button" onClick={() => { setLogView(null); setLogErr(null); }}>关闭</button></div>
           </div>
         </div>
       )}
@@ -4185,7 +4292,7 @@ function App() {
           >
             <div className="modal-head" id="add-cookie-title">
               <Icon name="cookie" />Add cookie<span className="mono muted">{cookieProfile.name}</span>
-              <button type="button" className="modal-close" aria-label="Close" disabled={cookieSaving} onClick={closeCookie}><Icon name="close" className="sm" /></button>
+              <button type="button" className="modal-close" aria-label="关闭" disabled={cookieSaving} onClick={closeCookie}><Icon name="close" className="sm" /></button>
             </div>
             <div className="modal-body">
               {cookieErr && <div className="modal-err"><Icon name="alert" className="sm" />{cookieErr}</div>}
@@ -4212,7 +4319,7 @@ function App() {
               </div>
             </div>
             <div className="modal-foot">
-              <button className="btn ghost" type="button" disabled={cookieSaving} onClick={closeCookie}>Cancel</button>
+              <button className="btn ghost" type="button" disabled={cookieSaving} onClick={closeCookie}>取消</button>
               <button className="btn primary" type="submit" disabled={cookieSaving || !cookieForm.name || !cookieForm.domain.trim() || !cookieForm.path.startsWith("/")}>
                 {cookieSaving ? "Adding…" : "Add cookie"}
               </button>
@@ -4225,49 +4332,37 @@ function App() {
         /* Form dialog: a stray backdrop click must not discard typed input —
            close via Cancel, the X, or Escape (the backdrop has no onClick). */
         <div className="modal-backdrop">
-          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="create-profile-title" onClick={(e) => e.stopPropagation()}>
+          <div className="modal profile-editor" role="dialog" aria-modal="true" aria-labelledby="create-profile-title" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head" id="create-profile-title">
-              <Icon name="plus" />New profile
-              <button type="button" className="modal-close" aria-label="Close" onClick={closeCreate}><Icon name="close" className="sm" /></button>
+              <Icon name="plus" />新建账号环境
+              <button type="button" className="modal-close" aria-label="关闭" onClick={closeCreate}><Icon name="close" className="sm" /></button>
             </div>
             <div className="modal-body">
               {createErr && <div className="modal-err"><Icon name="alert" className="sm" />{createErr}</div>}
               <div className="fld-row">
                 <label className="fld grow">
-                  <span>Name</span>
-                  <input value={form.name} placeholder="auto if blank" onChange={(e) => setF("name", e.target.value)} />
+                  <span>环境名称</span>
+                  <input value={form.name} placeholder="例如：小红书主账号" onChange={(e) => setF("name", e.target.value)} />
                 </label>
-                {!isCloudMode && (
-                  <label className="fld no">
-                    <span>Custom NO.</span>
-                    <input
-                      value={form.customNo}
-                      inputMode="numeric"
-                      maxLength={MAX_CUSTOM_NO}
-                      placeholder="auto"
-                      onChange={(e) => setF("customNo", e.target.value.replace(/\D/g, "").slice(0, MAX_CUSTOM_NO))}
-                    />
-                  </label>
-                )}
               </div>
               <div className="fld-row">
                 <label className="fld grow">
-                  <span>Folder</span>
+                  <span>分组</span>
                   <GroupPicker value={form.group} onChange={(v) => setF("group", v)} groups={editableGroups} allowCreate={!isCloudMode} />
                 </label>
                 <label className="fld grow">
-                  <span>Platform</span>
+                  <span>固定打开的网页</span>
                   <PlatformPicker value={form.platform} onChange={(v) => setF("platform", v)} />
                 </label>
               </div>
-              <div className="proxy-paste-row">
+<details className="profile-section"><summary><strong>网络与代理</strong><span>选填；不设置就使用当前网络</span></summary><div className="section-fields">              <div className="proxy-paste-row">
                 <label className="fld grow">
-                  <span>Paste proxy to autofill <span className="muted">(select type first · host:port:username:password)</span></span>
+                  <span>粘贴代理资料 <span className="muted">（先选协议；格式：地址:端口:用户名:密码）</span></span>
                   <input
                     type="password"
                     autoComplete="off"
                     value={proxyPaste}
-                    placeholder="Paste here — credentials stay hidden"
+                    placeholder="粘贴到这里，密码不会显示"
                     onChange={(e) => { setProxyPaste(e.target.value); setProxyPasteOk(null); }}
                     onPaste={(e) => {
                       const pasted = e.clipboardData.getData("text");
@@ -4276,30 +4371,30 @@ function App() {
                     onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); applyProxyPaste(proxyPaste); } }}
                   />
                 </label>
-                <button type="button" className="btn accent" disabled={!proxyPaste.trim()} onClick={() => applyProxyPaste(proxyPaste)}>Autofill</button>
+                <button type="button" className="btn accent" disabled={!proxyPaste.trim()} onClick={() => applyProxyPaste(proxyPaste)}>自动填写</button>
               </div>
               {proxyPasteOk && <div className="proxy-paste-ok"><Icon name="check" className="sm" />{proxyPasteOk}</div>}
               <div className="fld-row">
                 <label className="fld type">
-                  <span>Proxy type</span>
+                  <span>代理协议</span>
                   <select value={form.proxyType} onChange={(e) => setF("proxyType", e.target.value)}>
-                    <option value="http">http</option>
-                    <option value="https">https</option>
-                    <option value="socks5">socks5</option>
+                    <option value="http">HTTP（网页代理）</option>
+                    <option value="https">HTTPS（加密网页代理）</option>
+                    <option value="socks5">SOCKS5（通用代理）</option>
                   </select>
                 </label>
                 <label className="fld grow">
-                  <span>Host</span>
-                  <input value={form.host} placeholder="blank = no proxy" onChange={(e) => setF("host", e.target.value)} />
+                  <span>代理地址</span>
+                  <input value={form.host} placeholder="留空使用本机网络" onChange={(e) => setF("host", e.target.value)} />
                 </label>
                 <label className="fld port">
-                  <span>Port</span>
+                  <span>端口</span>
                   <input value={form.port} inputMode="numeric" placeholder="8080" onChange={(e) => setF("port", e.target.value)} />
                 </label>
               </div>
               <div className="fld-row">
-                <label className="fld grow"><span>Proxy user</span><input value={form.user} onChange={(e) => setF("user", e.target.value)} /></label>
-                <label className="fld grow"><span>Proxy pass</span><input type="password" value={form.pass} onChange={(e) => setF("pass", e.target.value)} /></label>
+                <label className="fld grow"><span>代理用户名</span><input value={form.user} onChange={(e) => setF("user", e.target.value)} /></label>
+                <label className="fld grow"><span>代理密码</span><input type="password" value={form.pass} onChange={(e) => setF("pass", e.target.value)} /></label>
               </div>
               <div className="proxy-check-actions">
                 <button
@@ -4310,11 +4405,11 @@ function App() {
                   onClick={checkCreateProxy}
                 >
                   <Icon name="activity" className="sm" />
-                  {createProxyCheck.checking ? "Checking…" : "Check proxy"}
+                  {createProxyCheck.checking ? "正在检测…" : "检测代理连接"}
                 </button>
               </div>
               <ProxyCheckFeedback hasProxy={createHasProxy} state={createProxyCheck} />
-              <FingerprintSettings engine={form.engine} screen={form.screen} onScreenChange={(value) => setF("screen", value)} platformOs={form.platformOs} onPlatformOsChange={(value) => setF("platformOs", value)} />
+</div></details><details className="profile-section"><summary><strong>浏览器与指纹</strong><span>已配置默认值，需要时再修改</span></summary><div className="section-fields">              <FingerprintSettings engine={form.engine} screen={form.screen} onScreenChange={(value) => setF("screen", value)} platformOs={form.platformOs} onPlatformOsChange={(value) => setF("platformOs", value)} />
               <div className="browser-options" role="radiogroup" aria-label="Browser">
                 {([
                   {
@@ -4336,10 +4431,22 @@ function App() {
                   </div>
                 ))}
               </div>
-            </div>
+</div></details><details className="profile-section"><summary><strong>自定义编号</strong><span>留空自动分配</span></summary><div className="section-fields">                {!isCloudMode && (
+                  <label className="fld no">
+                    <span>自定义编号</span>
+                    <input
+                      value={form.customNo}
+                      inputMode="numeric"
+                      maxLength={MAX_CUSTOM_NO}
+                      placeholder="自动分配"
+                      onChange={(e) => setF("customNo", e.target.value.replace(/\D/g, "").slice(0, MAX_CUSTOM_NO))}
+                    />
+                  </label>
+                )}
+</div></details>            </div>
             <div className="modal-foot">
-              <button className="btn ghost" onClick={closeCreate}>Cancel</button>
-              <button className="btn primary" disabled={creating} onClick={submitCreate}>{creating ? "Creating…" : "Create profile"}</button>
+              <button className="btn ghost" onClick={closeCreate}>取消</button>
+              <button className="btn primary" disabled={creating} onClick={submitCreate}>{creating ? "正在创建…" : "创建环境"}</button>
             </div>
           </div>
         </div>
@@ -4349,23 +4456,23 @@ function App() {
         /* Form dialog: a stray backdrop click must not discard typed input —
            close via Cancel, the X, or Escape (the backdrop has no onClick). */
         <div className="modal-backdrop">
-          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="edit-profile-title" onClick={(e) => e.stopPropagation()}>
+          <div className="modal profile-editor" role="dialog" aria-modal="true" aria-labelledby="edit-profile-title" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head" id="edit-profile-title">
-              <Icon name="edit" />Edit profile<span className="mono muted">{editId}</span>
-              <button type="button" className="modal-close" aria-label="Close" onClick={closeEdit}><Icon name="close" className="sm" /></button>
+              <Icon name="edit" />编辑账号环境<span className="mono muted">{editId}</span>
+              <button type="button" className="modal-close" aria-label="关闭编辑" onClick={closeEdit}><Icon name="close" className="sm" /></button>
             </div>
             <div className="modal-body">
               {editErr && <div className="modal-err"><Icon name="alert" className="sm" />{editErr}</div>}
               {editLoading ? (
-                <p className="hint" role="status">Loading profile…</p>
+                <p className="hint" role="status">正在读取环境…</p>
               ) : (
                 <>
-                  {editForm.proxyError && <div className="modal-err"><Icon name="alert" className="sm" />Stored proxy quarantined: {editForm.proxyError}. Replace it below or clear the field.</div>}
+                  {editForm.proxyError && <div className="modal-err"><Icon name="alert" className="sm" />原代理不可用：{editForm.proxyError}. 请展开“网络与代理”修改或清空。</div>}
                   {(editLive || (!isCloudMode && editRunning)) && (
                     <p className="hint" role="status">
                       {editLive
-                        ? "This browser is open. Changes save to this device now and sync to Cloud when it closes."
-                        : "This browser is open. Changes save now and apply the next time it launches."}
+                        ? "此环境正在运行，修改先保存在本机，关闭后同步云端。"
+                        : "此环境正在运行，修改会保存，并在下次打开时生效。"}
                     </p>
                   )}
                   {!isCloudMode && editMobile && (
@@ -4383,69 +4490,34 @@ function App() {
                       </button>
                     </div>
                   )}
-                  <div className="fld-row">
+<p className="profile-intro">日常只需要名称、网站和分组。下面的设置均为选填，展开后仍可修改。</p>                  <div className="fld-row">
                     <label className="fld grow">
-                      <span>Name</span>
+                      <span>环境名称</span>
                       <input value={editForm.name ?? ""} onChange={(e) => setEF("name", e.target.value)} />
                     </label>
-                    {!isCloudMode && (
-                      <label className="fld no">
-                        <span>Custom NO.</span>
-                        <input
-                          value={editForm.customNo ?? ""}
-                          inputMode="numeric"
-                          maxLength={MAX_CUSTOM_NO}
-                          placeholder={editSerial != null ? String(editSerial) : "auto"}
-                          onChange={(e) => setEF("customNo", e.target.value.replace(/\D/g, "").slice(0, MAX_CUSTOM_NO))}
-                        />
-                        <small>Digits only · blank uses the serial</small>
-                      </label>
-                    )}
-                  </div>
-                  <div className="fld-row">
+                  </div>                  <div className="fld-row">
                     <label className="fld grow">
-                      <span>Folder</span>
+                      <span>分组</span>
                       <GroupPicker value={editForm.group ?? ""} onChange={(v) => setEF("group", v)} groups={editableGroups} allowCreate={!isCloudMode} />
                     </label>
                     <label className="fld grow">
-                      <span>Platform</span>
+                      <span>固定打开的网页</span>
                       <PlatformPicker value={editForm.platform ?? ""} onChange={(v) => setEF("platform", v)} />
                     </label>
                   </div>
-                  {!outreachOfferDismissed && ["x.com", "linkedin.com", "telegram.org"].includes(editForm.platform ?? "") && (
-                    <div className="outreach-offer hint">
-                      <span>Need outreach campaigns?</span>
-                      <a href="https://xreacher.com/?utm_source=aliasmode&utm_medium=app&utm_campaign=outreach&utm_content=profile-editor" target="_blank" rel="noreferrer">Run outreach with Xreacher ↗</a>
-                      <button type="button" className="btn xs ghost" aria-label="Dismiss Xreacher offer" onClick={() => {
-                        setOutreachOfferDismissed(true);
-                        writeSetting("aliasmode.offers.xreacherDismissed", "1");
-                      }}><Icon name="close" className="sm" /></button>
-                    </div>
-                  )}
-                  <label className="fld">
-                    <span>Browser</span>
-                    <input value={editEngine === "firefox" ? "AliasMode Firefox" : "CloakBrowser"} readOnly className="ro" />
-                    <small>{editEngine === "firefox"
-                      ? "Native Firefox profile · no CDP, PDF, or Chrome extensions."
-                      : "CDP, PDF, and Chrome extensions are available."}</small>
-                  </label>
-                  <label className="fld">
-                    <span>Tags <span className="muted">(comma-separated)</span></span>
-                    <input value={editForm.tags ?? ""} placeholder="warmup, us, priority" onChange={(e) => setEF("tags", e.target.value)} />
-                  </label>
-                  <div className="fld-row">
+<details className="profile-section"><summary><strong>网络与代理</strong><span>默认使用本机网络；已有设置会保留</span></summary><div className="section-fields">                  <div className="fld-row">
                     <label className="fld type">
-                      <span>Proxy type</span>
+                      <span>代理协议</span>
                       <select value={editForm.proxyType ?? "http"} onChange={(e) => setEF("proxyType", e.target.value)}>
-                        <option value="http">http</option>
-                        <option value="https">https</option>
-                        <option value="socks5">socks5</option>
+                        <option value="http">HTTP（网页代理）</option>
+                        <option value="https">HTTPS（加密网页代理）</option>
+                        <option value="socks5">SOCKS5（通用代理）</option>
                       </select>
                     </label>
                     <label className="fld grow">
-                      <span>Proxy</span>
-                      <input value={editForm.proxy ?? ""} placeholder="host:port:username:password" onChange={(e) => setEF("proxy", e.target.value)} />
-                      <small>Leave blank to launch on a direct connection.</small>
+                      <span>代理地址</span>
+                      <input value={editForm.proxy ?? ""} placeholder="地址:端口:用户名:密码" onChange={(e) => setEF("proxy", e.target.value)} />
+                      <small>留空使用本机网络。已有代理如需保留，请不要清空。</small>
                     </label>
                   </div>
                   <div className="proxy-check-actions">
@@ -4457,7 +4529,7 @@ function App() {
                       onClick={checkEditedProxy}
                     >
                       <Icon name="activity" className="sm" />
-                      {editProxyCheck.checking ? "Checking…" : "Check proxy"}
+                      {editProxyCheck.checking ? "正在检测…" : "检测代理连接"}
                     </button>
                   </div>
                   <ProxyCheckFeedback hasProxy={editHasProxy} state={editProxyCheck} />
@@ -4471,33 +4543,40 @@ function App() {
                           onClick={refreshEditedTimezone}
                         >
                           <Icon name="activity" className="sm" />
-                          {timezoneBusy ? "Looking up timezone…" : editHasProxy ? "Set timezone from proxy" : "Use current connection timezone"}
+                          {timezoneBusy ? "正在获取时区…" : editHasProxy ? "按代理位置设置时区" : "使用当前网络的时区"}
                         </button>
                       </div>
                       <p className="hint">{editProxyChanged
-                        ? "Save proxy changes before setting the timezone."
-                        : "This action saves the timezone immediately. It applies the next time this profile opens."}</p>
+                        ? "请先保存代理修改，再设置时区。"
+                        : "这个操作会立即保存时区，下次打开环境生效。"}</p>
                     </>
                   )}
-                  <div className="fld-row">
-                    <CopyField label="Username" value={editForm.username ?? ""} onChange={(value) => setEF("username", value)} />
-                    <CopyField label="Password" value={editForm.password ?? ""} onChange={(value) => setEF("password", value)} />
+</div></details><details className="profile-section"><summary><strong>账号资料</strong><span>选填；登录网站不需要在这里重复填写</span></summary><div className="section-fields"><p className="hint">这里用于保存和复制账号资料。实际登录请在打开的网站内完成。</p>                  <div className="fld-row">
+                    <CopyField label="登录账号" value={editForm.username ?? ""} onChange={(value) => setEF("username", value)} />
+                    <CopyField label="登录密码" value={editForm.password ?? ""} onChange={(value) => setEF("password", value)} />
                   </div>
                   <div className="fld-row">
-                    <CopyField label="Email" value={editForm.email ?? ""} onChange={(value) => setEF("email", value)} />
-                    <CopyField label="Email password" value={editForm.emailPassword ?? ""} onChange={(value) => setEF("emailPassword", value)} />
+                    <CopyField label="邮箱" value={editForm.email ?? ""} onChange={(value) => setEF("email", value)} />
+                    <CopyField label="邮箱密码" value={editForm.emailPassword ?? ""} onChange={(value) => setEF("emailPassword", value)} />
                   </div>
-                  <CopyField label="2FA secret" value={editForm.twofa ?? ""} onChange={(value) => setEF("twofa", value)} />
+                  <CopyField label="两步验证密钥" value={editForm.twofa ?? ""} onChange={(value) => setEF("twofa", value)} />
                   {!isCloudMode && editTotp && (
                     <div className="authrow">
-                      <span className="authlabel">Authenticator</span>
+                      <span className="authlabel">动态验证码</span>
                       <span className="authcode">{editTotp.code.slice(0, 3)} {editTotp.code.slice(3)}</span>
                       <span className="authsecs" title="seconds until it refreshes">{editTotp.secs}s</span>
                       <button className="btn xs" onClick={() => navigator.clipboard?.writeText(editTotp.code)}>
-                        <Icon name="copy" className="sm" />Copy
+                        <Icon name="copy" className="sm" />复制
                       </button>
                     </div>
                   )}
+</div></details><details className="profile-section"><summary><strong>浏览器与指纹</strong><span>浏览器信息、显示参数、时区和扩展</span></summary><div className="section-fields">                  <label className="fld">
+                    <span>浏览器类型</span>
+                    <input value={editEngine === "firefox" ? "火狐浏览器" : "定制浏览器"} readOnly className="ro" />
+                    <small>{editEngine === "firefox"
+                      ? "使用火狐原生环境，不支持谷歌扩展、调试协议和文档打印。"
+                      : "支持浏览器调试、文档打印和谷歌扩展。"}</small>
+                  </label>
                   <FingerprintSettings
                     engine={editEngine} screen={editForm.resolution ?? ""} onScreenChange={(value) => setEF("resolution", value)}
                     platformOs={editForm.platformOs ?? ""} onPlatformOsChange={editEngine === "chromium" ? (value) => setEF("platformOs", value) : undefined}
@@ -4507,27 +4586,54 @@ function App() {
                   />
                   {editEngine === "chromium" && editExtensionChoices.length > 0 && (
                     <div className="fld">
-                      <span>Extensions</span>
+                      <span>扩展插件</span>
                       <div className="extassign">
                         {editExtensionChoices.map((x) => (
                           <label key={x.id} className="extchk">
                             <input type="checkbox" checked={editExts.includes(x.id)} onChange={() => toggleEditExt(x.id)} />
-                            <span>{x.name}{x.missing && <span className="muted"> · Not installed on this device</span>}</span>
+                            <span>{x.name}{x.missing && <span className="muted"> · 本机未安装</span>}</span>
                           </label>
                         ))}
                       </div>
                     </div>
                   )}
-                  <p className="formnote">
-                    Cookies and locked fingerprint values are preserved. Only editable fields change.
-                    {editEngine === "chromium" && " Extensions load when the browser opens."}
+                  {!outreachOfferDismissed && ["x.com", "linkedin.com", "telegram.org"].includes(editForm.platform ?? "") && (
+                    <div className="outreach-offer hint">
+                      <span>Need outreach campaigns?</span>
+                      <a href="https://xreacher.com/?utm_source=aliasmode&utm_medium=app&utm_campaign=outreach&utm_content=profile-editor" target="_blank" rel="noreferrer">Run outreach with Xreacher ↗</a>
+                      <button type="button" className="btn xs ghost" aria-label="Dismiss Xreacher offer" onClick={() => {
+                        setOutreachOfferDismissed(true);
+                        writeSetting("aliasmode.offers.xreacherDismissed", "1");
+                      }}><Icon name="close" className="sm" /></button>
+                    </div>
+                  )}
+</div></details><details className="profile-section"><summary><strong>编号与标签</strong><span>管理多个账号时使用</span></summary><div className="section-fields">                    {!isCloudMode && (
+                      <label className="fld no">
+                        <span>自定义编号</span>
+                        <input
+                          value={editForm.customNo ?? ""}
+                          inputMode="numeric"
+                          maxLength={MAX_CUSTOM_NO}
+                          placeholder={editSerial != null ? String(editSerial) : "auto"}
+                          onChange={(e) => setEF("customNo", e.target.value.replace(/\D/g, "").slice(0, MAX_CUSTOM_NO))}
+                        />
+                        <small>只填数字，留空则自动编号</small>
+                      </label>
+                    )}
+                  <label className="fld">
+                    <span>标签 <span className="muted">（用英文逗号分隔）</span></span>
+                    <input value={editForm.tags ?? ""} placeholder="主账号, 公司, 常用" onChange={(e) => setEF("tags", e.target.value)} />
+                  </label>
+</div></details>                  <p className="formnote">
+                    保存设置会保留现有登录资料和固定指纹。
+                    {editEngine === "chromium" && " 扩展在下次打开环境时加载。"}
                   </p>
                 </>
               )}
             </div>
             <div className="modal-foot">
-              <button className="btn ghost" onClick={closeEdit}>Cancel</button>
-              <button className="btn primary" disabled={editSaving || editLoading || timezoneBusy} onClick={saveEdit}>{editSaving ? "Saving…" : "Save changes"}</button>
+              <button className="btn ghost" onClick={closeEdit}>取消</button>
+              <button className="btn primary" disabled={editSaving || editLoading || timezoneBusy} onClick={saveEdit}>{editSaving ? "正在保存…" : "保存设置"}</button>
             </div>
           </div>
         </div>
@@ -4540,7 +4646,7 @@ function App() {
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <Icon name="fileImport" />Import profiles
-              <button type="button" className="modal-close" aria-label="Close" onClick={closeBulk}><Icon name="close" className="sm" /></button>
+              <button type="button" className="modal-close" aria-label="关闭" onClick={closeBulk}><Icon name="close" className="sm" /></button>
             </div>
             <div className="modal-body">
               {bulkErr && <div className="modal-err"><Icon name="alert" className="sm" />{bulkErr}</div>}
@@ -4657,9 +4763,9 @@ function App() {
                 <Icon name="export" className="sm" />.txt example
               </button>
               <span className="spacer" />
-              <button className="btn ghost" onClick={closeBulk}>Cancel</button>
+              <button className="btn ghost" onClick={closeBulk}>取消</button>
               <button className="btn primary" disabled={bulkBusy || (!bulkFiles.length && !bulkText.trim()) || (isCloudMode && !bulkGroup)} onClick={submitBulk}>
-                <Icon name="fileImport" className="sm" />{bulkBusy ? "Importing…" : "Import profiles"}
+                <Icon name="fileImport" className="sm" />{bulkBusy ? "Importing…" : "导入账号"}
               </button>
             </div>
           </div>
@@ -4671,12 +4777,12 @@ function App() {
            close via Cancel, the X, or Escape (the backdrop has no onClick). */
         <div className="modal-backdrop">
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">Update profiles from file<button type="button" className="modal-close" aria-label="Close" onClick={() => setShowUpdate(false)}><Icon name="close" className="sm" /></button></div>
+            <div className="modal-head">Update profiles from file<button type="button" className="modal-close" aria-label="关闭" onClick={() => setShowUpdate(false)}><Icon name="close" className="sm" /></button></div>
             <div className="modal-body">
               {updateErr && <div className="modal-err"><Icon name="alert" className="sm" />{updateErr}</div>}
               {updateResult && <div className="modal-ok"><Icon name="check" className="sm" />{updateResult}</div>}
               <ol className="steps">
-                <li><b>Export</b> the profiles you want to change — that gives you a file with each profile's <code>id</code> (how rows are matched).</li>
+                <li><b>导出</b> the profiles you want to change — that gives you a file with each profile's <code>id</code> (how rows are matched).</li>
                 <li><b>Edit</b> the columns you want (name, username, password, 2FA, proxy…). Keep the <code>id</code> column; delete any column you don't want to touch.</li>
                 {!isCloudMode && <li>Add a <code>custom_no</code> column to renumber profiles in bulk — that number shows in the roster and in the launched browser's window title.</li>}
                 <li><b>Re-upload</b> the edited file below. IDs in the file determine which profiles change, not the current selection. Cookies &amp; fingerprints are preserved — editing a <code>cookie</code> or <code>ua</code> column has no effect.</li>
@@ -4719,7 +4825,7 @@ function App() {
               {updateFile && <div className="bulkfiles"><Icon name="file" className="sm" />Selected: <b>{updateFile.name}</b></div>}
             </div>
             <div className="modal-foot">
-              <button className="btn ghost" onClick={() => setShowUpdate(false)}>Close</button>
+              <button className="btn ghost" onClick={() => setShowUpdate(false)}>关闭</button>
               <button className="btn primary" disabled={updateBusy || !updateFile} onClick={submitUpdate}>{updateBusy ? "Updating…" : "Update profiles"}</button>
             </div>
           </div>

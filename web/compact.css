@@ -1,0 +1,100 @@
+/* A compact shell around the original, fully functional panels. */
+.compact-shell { max-width: 1500px; flex-direction: column; border: 0; }
+.compact-shell [hidden] { display: none !important; }
+.command-bar { display:flex; align-items:center; gap:28px; min-height:76px; padding:16px 28px; background:var(--surface); border-bottom:1px solid var(--line); }
+.command-brand { display:flex; align-items:center; gap:12px; flex-shrink:0; }
+.command-brand svg { width:28px; height:28px; }
+.command-brand strong { display:block; font-size:19px; font-weight:700; letter-spacing:.02em; }
+.command-brand span { display:block; font-size:11px; color:var(--muted); margin-top:3px; }
+.command-summary { display:flex; align-items:baseline; gap:6px; color:var(--muted); font-size:12px; }
+.command-summary strong { font-size:18px; font-variant-numeric:tabular-nums; color:var(--ink); }
+.command-summary span { padding:0 8px; }
+.command-actions { display:flex; gap:8px; margin-left:auto; flex-wrap:wrap; }
+.command-actions .btn { min-height:36px; box-shadow:none; }
+.workspace-tabs { display:flex; align-items:stretch; gap:5px; padding:0 24px; background:var(--surface); border-bottom:1px solid var(--line); overflow-x:auto; flex-shrink:0; }
+.workspace-tab { position:relative; border:0; padding:15px 15px; background:transparent; color:var(--muted); font:inherit; font-size:13px; white-space:nowrap; cursor:pointer; }
+.workspace-tab:hover { color:var(--ink); background:var(--surface-hover); }
+.workspace-tab[aria-current=page] { color:var(--accent); font-weight:650; }
+.workspace-tab[aria-current=page]::after { content:""; position:absolute; bottom:0; left:14px; right:14px; height:3px; border-radius:3px 3px 0 0; background:var(--accent); }
+.workspace-tab:focus-visible { outline:2px solid var(--accent); outline-offset:-4px; }
+.compact-shell .main { min-height:0; overflow:auto; }
+.compact-shell .pagehead { min-height:56px; padding:10px 28px; background:transparent; border:0; flex-shrink:0; }
+.compact-shell .pagehead h1 { font-size:17px; letter-spacing:0; }
+.compact-shell .pagehead .account-button { background:var(--surface); }
+.workspace-body { display:flex; flex-direction:column; flex:1; min-height:0; }
+.compact-shell .workspace { width:calc(100% - 48px); margin:0 24px 20px; border-radius:10px; box-shadow:none; min-height:280px; }
+.compact-shell .account-save-filter { padding:12px 16px; }
+.compact-shell .account-save-filter p { font-size:11.5px; margin:8px 0 0; }
+.compact-shell .account-save-tabs button { padding:7px 12px; font-size:12px; }
+.compact-shell .filterbar { padding:10px 16px; }
+.compact-shell .filterbar .searchfield { max-width:520px; }
+.compact-shell .toolbar { padding:8px 14px; gap:7px; }
+.compact-shell .toolbar .btn { font-size:12px; box-shadow:none; }
+.compact-shell .profile-table td { padding-top:8px; padding-bottom:8px; }
+.compact-shell .profile-table th { font-size:11px; }
+.compact-shell .statusbar { padding:9px 14px; flex-wrap:wrap; row-gap:8px; }
+.selection-warning { display:flex; align-items:center; gap:8px; padding:8px 14px; background:var(--warn-soft); color:var(--warn-ink); font-size:12px; flex-wrap:wrap; border-bottom:1px solid var(--warn-line); }
+.compact-shell .workspace-tools-menu { position:absolute; right:24px; top:74px; bottom:16px; width:292px; max-width:calc(100% - 32px); z-index:71; border:1px solid var(--line); border-radius:12px; box-shadow:var(--sh-pop); overflow:auto; padding:12px; display:flex; }
+.workspace-tools-menu .brandrow, .workspace-tools-menu .newrow, .workspace-tools-menu .sidecredit { display:none; }
+.workspace-tools-menu .sidefoot { margin-top:20px; flex-shrink:0; }
+.workspace-tools-menu .folders { max-height:none; }
+.workspace-tools-menu .sidenav, .workspace-tools-menu .sidesection { flex-shrink:0; }
+.tools-dismiss { align-self:flex-end; margin-bottom:10px; }
+.tools-scrim { position:absolute; inset:74px 0 0; z-index:70; border:0; background:rgba(0,0,0,.12); cursor:default; }
+.local-tool-panel { margin:0 24px 20px; flex:1; min-height:520px; display:flex; flex-direction:column; border:1px solid var(--line); border-radius:10px; overflow:hidden; background:var(--surface); }
+.local-tool-heading { display:flex; align-items:center; flex-wrap:wrap; gap:12px; padding:10px 14px; border-bottom:1px solid var(--line); }
+.local-tool-heading span { flex:1; font-size:11px; color:var(--muted); }
+.local-tool-panel iframe { display:block; width:100%; flex:1; min-height:450px; border:0; background:var(--surface); }
+.local-tool-panel > p { padding:0 16px; }
+@media(min-width:1500px) { .compact-shell .profile-table td { padding-top:10px; padding-bottom:10px; } }
+@media(max-width:900px) { .command-bar { padding:14px 16px; gap:12px; flex-wrap:wrap; } .command-summary { display:none; } .command-actions { gap:5px; } .workspace-tabs { padding:0 8px; } .workspace-tab { padding:13px 11px; } .compact-shell .pagehead { padding:10px 16px; } .compact-shell .workspace { width:calc(100% - 24px); margin:0 12px 12px; } .local-tool-panel { margin:0 12px 12px; } }
+@media(max-width:540px) { .command-actions { width:100%; margin:0; } .command-actions .btn { flex:1; } .command-brand strong { font-size:17px; } .compact-shell .pagehead .who { display:none; } .compact-shell .filterbar { flex-wrap:wrap; } .compact-shell .filterbar .searchfield { min-width:100%; } .local-tool-heading span { flex-basis:100%; order:3; } .compact-shell .workspace-tools-menu { top:125px; } .tools-scrim { top:125px; } }
+
+/* The approved single-page layout: account roster, then three live settings cards. */
+:root:not([data-theme="dark"]) {
+  --bg:#f7f7f8; --surface-sunken:#fafafb; --surface-hover:#f4f5f7;
+  --ink:#22252b; --ink-soft:#4d535d; --muted:#797d86; --line:#e8e9ed; --line-soft:#f0f1f3;
+  --accent:#002fa7; --accent-ink:#002fa7; --accent-fill:#002fa7;
+  --accent-hover:#00278d; --accent-fill-hover:#00278d; --accent-soft:#f0f4ff;
+}
+.command-bar { padding:16px 36px; min-height:76px; flex-shrink:0; }
+.command-brand > svg { width:38px; height:38px; padding:7px; border-radius:9px; background:var(--accent-fill); color:white; }
+.command-brand > svg path { stroke:currentColor; }
+.workspace-tabs { padding:0 26px; background:var(--bg); }
+.workspace-tab { font-size:12px; padding:12px 11px; }
+.compact-shell .pagehead { padding:16px 36px 12px; min-height:60px; }
+.compact-shell .pagehead h1 { font-size:19px; }
+.compact-shell .main { scrollbar-gutter:stable; }
+.compact-shell .main[data-page=profiles] .workspace-body { flex:none; order:1; }
+.compact-shell .main[data-page=profiles] .workspace { flex:none; min-height:0; }
+.compact-shell .workspace { width:calc(100% - 72px); margin:0 36px 20px; border-radius:9px; }
+.compact-shell .main[data-page=profiles] .tablewrap { flex:none; max-height:520px; }
+.compact-shell .profile-table td { padding-top:6px; padding-bottom:6px; }
+.compact-shell .name-cell .n { font-size:13px; }
+.compact-shell .name-cell .sub { font-size:10px; line-height:1.3; }
+.compact-shell .account-save-badge { font-size:10px; padding:1px 5px; }
+.compact-shell .toolbar { padding:6px 16px; }
+.compact-shell .toolbar .btn { font-size:11px; min-height:28px; }
+.compact-shell .toolbar > .muted { font-size:11px; }
+.compact-shell .profile-table th { font-size:10px; height:34px; }
+.compact-shell .statusbar { padding:8px 16px; }
+.shared-tool-panel { flex:none; min-height:0; order:2; border:0; background:transparent; overflow:visible; margin:0 36px 24px; }
+.shared-tool-panel iframe { flex:none; min-height:0; background:transparent; }
+.home-shared-panel .local-tool-heading { padding:0 0 13px; border:0; gap:12px; }
+.home-shared-panel h2 { font-size:15px; margin:0; font-weight:650; }
+.home-shared-panel .local-tool-heading span { font-size:11px; }
+.home-shared-panel .local-tool-heading .btn { font-size:11px; }
+.shared-tool-panel:not(.home-shared-panel) .local-tool-heading { padding:0 0 16px; border:0; }
+@media(max-width:900px) {
+  .command-bar { padding:14px 18px; }
+  .workspace-tabs { padding:0 8px; }
+  .compact-shell .pagehead { padding:14px 18px 10px; }
+  .compact-shell .workspace { width:calc(100% - 36px); margin:0 18px 18px; }
+  .shared-tool-panel { margin:0 18px 20px; }
+  .home-shared-panel .local-tool-heading span { display:none; }
+  .home-shared-panel .local-tool-heading .btn { margin-left:auto; }
+}
+@media(max-width:540px) {
+  .compact-shell .workspace { width:calc(100% - 24px); margin:0 12px 16px; }
+  .shared-tool-panel { margin:0 12px 18px; }
+}

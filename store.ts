@@ -22,7 +22,9 @@ import type {
 import { normalizeProfileEngine } from "./firefox-config.ts";
 import { normalizeProxySpec } from "./proxy.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
+import { purposeTags, type ProfilePurpose } from './profile-purpose';
 import { assertValidProfile } from "./profile-validation.ts";
+import { sessionSnapshotStatus, type SessionMetadata, type SessionSnapshotStatus, type CaptureFailureReason, type RestoreFailureReason } from "./session-status.ts";
 
 export class ProfileStore {
   private db: Database;
@@ -219,6 +221,7 @@ export class ProfileStore {
       "fp_verdict_json TEXT NOT NULL DEFAULT ''",
       "session_json TEXT NOT NULL DEFAULT ''",
       "session_restore_pending INTEGER NOT NULL DEFAULT 0",
+      "session_metadata_json TEXT NOT NULL DEFAULT '{}'",
     ]) {
       try {
         this.db.exec(`ALTER TABLE profiles ADD COLUMN ${col}`);
@@ -359,7 +362,7 @@ export class ProfileStore {
         this.upsertProfile(profile);
         const bundle = sessions.get(profile.id);
         if (bundle !== undefined) {
-          this.saveSessionBundle(profile.id, bundle);
+          this.saveSessionBundle(profile.id, bundle, "import");
           this.db.query(`UPDATE profiles SET session_restore_pending = 1 WHERE id = ?`).run(profile.id);
         }
       }
@@ -380,12 +383,39 @@ export class ProfileStore {
   }
 
   /** Capturing live state must never arm an import restore. */
-  saveSessionBundle(id: string, bundle: string): void {
-    this.db.query(`UPDATE profiles SET session_json = ? WHERE id = ?`).run(bundle, id);
+  saveSessionBundle(id: string, bundle: string, source: "capture" | "import" | "saved" = "saved", at = Date.now()): void {
+    const metadata: SessionMetadata = {
+      savedAt: at, capturedAt: source === "capture" ? at : null, source,
+      ...(source === "capture" ? { lastCapture: { status: "saved", at } as const } : {}),
+    };
+    this.db.query(`UPDATE profiles SET session_json = ?, session_metadata_json = ? WHERE id = ?`).run(bundle, JSON.stringify(metadata), id);
   }
 
-  markSessionRestored(id: string, bundle: string): void {
-    this.db.query(`UPDATE profiles SET session_restore_pending = 0 WHERE id = ? AND session_json = ?`).run(id, bundle);
+  private sessionMetadata(id: string): SessionMetadata {
+    const value = this.db.query<{ session_metadata_json: string }, [string]>(`SELECT session_metadata_json FROM profiles WHERE id = ?`).get(id)?.session_metadata_json;
+    try { return value ? JSON.parse(value) : {}; } catch { return {}; }
+  }
+
+  getSessionSnapshotStatus(id: string, now = Date.now()): SessionSnapshotStatus {
+    const row = this.db.query<{ session_json: string; cookies_json: string; session_restore_pending: number }, [string]>(
+      `SELECT session_json, cookies_json, session_restore_pending FROM profiles WHERE id = ?`,
+    ).get(id);
+    return sessionSnapshotStatus(row?.session_json || null, row ? JSON.parse(row.cookies_json) : [], this.sessionMetadata(id), !!row?.session_restore_pending, now);
+  }
+
+  recordSessionCaptureFailure(id: string, reason: CaptureFailureReason, at = Date.now()): void {
+    const metadata = { ...this.sessionMetadata(id), lastCapture: { status: "failed", reason, at } };
+    this.db.query(`UPDATE profiles SET session_metadata_json = ? WHERE id = ?`).run(JSON.stringify(metadata), id);
+  }
+
+  recordSessionRestoreFailure(id: string, bundle: string, reason: RestoreFailureReason, at = Date.now()): void {
+    const metadata = { ...this.sessionMetadata(id), lastRestore: { status: "failed", reason, at } };
+    this.db.query(`UPDATE profiles SET session_metadata_json = ? WHERE id = ? AND session_json = ?`).run(JSON.stringify(metadata), id, bundle);
+  }
+
+  markSessionRestored(id: string, bundle: string, navigationFailed = false): void {
+    const metadata = { ...this.sessionMetadata(id), lastRestore: { status: navigationFailed ? "restored-navigation-failed" : "restored", at: Date.now() } };
+    this.db.query(`UPDATE profiles SET session_restore_pending = 0, session_metadata_json = ? WHERE id = ? AND session_json = ?`).run(JSON.stringify(metadata), id, bundle);
   }
 
   getProfile(id: string): Profile | null {
@@ -393,6 +423,12 @@ export class ProfileStore {
       .query<any, [string]>(`SELECT * FROM profiles WHERE id = ? AND trashed_at = 0`)
       .get(id);
     return row ? rowToProfile(row) : null;
+  }
+
+  listProfileNames(): {id: string; name: string}[] {
+    return this.db.query<{id: string; name: string}, []>(
+      "SELECT id, name FROM profiles WHERE trashed_at = 0 ORDER BY name, id"
+    ).all();
   }
 
   listProfiles(): Profile[] {
@@ -470,6 +506,16 @@ export class ProfileStore {
 
   clearAgentTemporary(profileId: string): void {
     this.db.query(`DELETE FROM agent_temporary_profiles WHERE profile_id = ?`).run(profileId);
+  }
+
+  setProfilePurpose(profileId:string,purpose:Exclude<ProfilePurpose,'temporary'>):void {
+    this.db.transaction(()=>{
+      const profile=this.getProfile(profileId);
+      if(!profile)throw new Error('账号不存在');
+      profile.tags=purposeTags(profile.tags,purpose);
+      this.upsertProfile(profile);
+      this.clearAgentTemporary(profileId);
+    })();
   }
 
   listAgentTemporary(): string[] {

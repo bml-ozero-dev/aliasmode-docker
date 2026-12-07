@@ -45,6 +45,8 @@ import {
 } from "./lifecycle-admission.ts";
 
 export interface DashboardServerOptions {
+  /** Local integrations retain the same loopback listener. */
+  extraRequest?: (request: Request) => Promise<Response | null>;
   launcher: Launcher;
   store: ProfileStore;
   /** When set, the dashboard routes profiles/open/close/import/move via the hub. */
@@ -273,6 +275,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
     // Queue wait plus a complete remote restore can legitimately hold a lifecycle
     // response for several minutes while the shared transition cap does its job.
     idleTimeout: 240,
+    maxRequestBodySize: 192 * 1024 * 1024,
     // Development mode watches the app folder for hot reload. On Windows that
     // watcher leaks kernel memory on every database write until the host stalls.
     development: false,
@@ -291,6 +294,8 @@ export function serveDashboard(opts: DashboardServerOptions) {
     },
     fetch: async (req, server) => {
       const reqUrl = new URL(req.url);
+      const extra = await opts.extraRequest?.(req);
+      if (extra) return extra;
       if ((reqUrl.pathname === "/ui/api/scripts" || reqUrl.pathname.startsWith("/ui/api/scripts/"))
         && !isLoopbackAddress(server.requestIP(req)?.address)) {
         return Response.json({ ok: false, error: "loopback access only" }, { status: 403 });

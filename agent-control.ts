@@ -16,6 +16,7 @@ import type { LifecycleAdmissionController } from "./lifecycle-admission.ts";
 import type { RemoteCoordinator } from "./remote.ts";
 import { ProxyReplacementInputError, runProxyReplacements } from "./proxy-replacements.ts";
 import type { ProfileStore } from "./store.ts";
+import { purposeTags, profilePurpose } from './profile-purpose';
 
 export const AGENT_CONTROL_PROTOCOL = "aliasmode-agent-v1";
 export const AGENT_CONTROL_PATH = "/api/agent/v1/connect";
@@ -386,6 +387,8 @@ export class AgentControlSession {
   private async createProfile(params: Record<string, unknown>): Promise<{ id: string; temporary: boolean }> {
     const input = object(params.input ?? {});
     const temporary = params.temporary === true;
+    const tags=Array.isArray(input.tags)?input.tags.map(String):[];
+    input.tags=purposeTags(tags,temporary?'temporary':tags.some(tag=>['用途:正式项目','用途:操控专用','用途:临时调用'].includes(tag))?profilePurpose({tags}):'operator');
     let id: string;
     if (this.deps.remote) {
       id = (await this.deps.remote.createProfile(input as NewProfileInput)).id;
@@ -502,6 +505,7 @@ export class AgentControlSession {
     closed: true;
     sync?: "complete" | "pending" | "conflict";
     deleted: boolean;
+    sessionSnapshot?: { saved: boolean };
   }> {
     return await this.deps.admission.run(
       { kind: "stop", profileIds: [profileId] },
@@ -514,6 +518,7 @@ export class AgentControlSession {
         }
         let closed: boolean;
         let sync: "complete" | "pending" | "conflict" | undefined;
+        let sessionSnapshot: { saved: boolean } | undefined;
         if (this.deps.cloudBrowser) {
           const result = await this.deps.cloudBrowser.close(profileId);
           closed = result.closed;
@@ -521,7 +526,14 @@ export class AgentControlSession {
         } else if (this.deps.remote) {
           closed = await this.deps.remote.close(profileId);
         } else {
-          closed = await this.deps.launcher.stop(profileId);
+          const launch = this.deps.store.getLaunch(profileId);
+          // Local CDP profiles need a portable checkpoint before their browser is gone.
+          // Native disk persistence alone does not populate the export bundle.
+          if (launch && !isFirefoxEngine(launch)) {
+            const saved = await this.deps.launcher.captureLocalSession(profileId).catch(() => false);
+            sessionSnapshot = { saved };
+          }
+          closed = await this.deps.launcher.stop(profileId, launch ?? undefined);
         }
         if (!closed) throw agentError("close_unconfirmed", `browser teardown is unconfirmed: ${profileId}`);
 
@@ -537,6 +549,7 @@ export class AgentControlSession {
           profileId,
           closed: true as const,
           ...(sync ? { sync } : {}),
+          ...(sessionSnapshot ? { sessionSnapshot } : {}),
           deleted,
         };
       },

@@ -19,6 +19,7 @@ export type { CloudDiagnosticEvent } from "../cloud-diagnostics.ts";
 export type HealthStatus = "suspended" | "alive" | "no_data";
 
 export interface UiProfile {
+  purpose?: 'formal' | 'operator' | 'temporary';
   id: string;
   name: string;
   /** Browser family. Legacy profiles without a value are Chromium. */

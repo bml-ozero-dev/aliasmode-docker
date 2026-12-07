@@ -205,7 +205,7 @@ export function ScriptsPage({ onViewRun }: { onViewRun: () => void }) {
   };
 
   if (!desktop) {
-    return <div className="workspace scripts-page"><div className="emptystate"><b>Scripts require the desktop app.</b><p>Open AliasMode in the desktop app to manage local scripts.</p></div></div>;
+    return <div className="workspace scripts-page"><div className="emptystate"><b>脚本功能需要桌面应用支持。</b><p>请在桌面应用中管理和运行本地脚本。此网页保留入口，但不能直接运行。</p></div></div>;
   }
 
   const isPublished = script?.publishedRevision !== null && script?.publishedRevision !== undefined;
@@ -452,7 +452,7 @@ export function ScriptRunPanel({ open, selectedProfiles, onClose }: {
       <div className="modal script-run-modal" role="dialog" aria-modal="true" aria-labelledby="script-run-title" onClick={(event) => event.stopPropagation()}>
         <div className="modal-head" id="script-run-title">Run script<button type="button" className="modal-close" aria-label="Close" onClick={onClose}>×</button></div>
         <div className="modal-body">
-          {!desktop ? <div className="modal-err">Scripts require the desktop app.</div> : <>
+          {!desktop ? <div className="modal-err">脚本功能需要桌面应用支持。</div> : <>
             <p className="formnote">Scripts run locally with your computer permissions.</p>
             {error && <div className="modal-err" role="alert">{error}</div>}
             <label className="fld"><span>Script</span><select className="select" value={scriptId} onChange={(event) => setScriptId(event.target.value)} disabled={busy || runActive}><option value="">Choose a script…</option>{scripts.map((script) => <option key={script.id} value={script.id}>{script.name}</option>)}</select></label>

@@ -88,6 +88,8 @@ export const VERDICT_FIELDS: ReadonlyArray<keyof ObservedFingerprint> = [
   "hardwareConcurrency",
   "deviceMemory",
   "languages",
+  "language",
+  "timezone",
   "screen",
   "platform",
 ];

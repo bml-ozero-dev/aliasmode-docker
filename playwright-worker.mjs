@@ -2,6 +2,7 @@ import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { capturePrivateFingerprint } from "./privacy-probe.mjs";
 
 export const VERSION = 1;
 export const MAX_BYTES = 16 * 1024 * 1024;
@@ -63,6 +64,16 @@ async function closeWithin(close, timeoutMs = 5_000) {
 }
 
 async function withBrowser(chromium, endpoint, timeout, operation, run) {
+  // Checkpoints and cookie-only operations use protocol/main-world methods.
+  // None needs a selector world installed into every existing user tab.
+  const key=Symbol.for('aliasmode.readOnlySessionCapture.v1');
+  const previous=globalThis[key];
+  globalThis[key]=operation==='session-capture'||operation==='cookie-harvest'||operation==='cookie-add';
+  try {return await withBrowserConnected(chromium,endpoint,timeout,operation,run);}
+  finally {if(previous===undefined)delete globalThis[key];else globalThis[key]=previous;}
+}
+
+async function withBrowserConnected(chromium, endpoint, timeout, operation, run) {
   const deadline = Date.now() + timeout;
   const sessionOperation = operation === "session-restore" || operation === "session-capture";
   let browser;
@@ -149,6 +160,7 @@ function canonicalUserPageUrl(value) {
     if (parsed.searchParams.has("__aliasmode_session_capture__")
       || parsed.searchParams.has("__aliasmode_fingerprint__")
       || parsed.searchParams.has("__aliasmode_session_restore__")) return undefined;
+    if (["127.0.0.1", "localhost"].includes(parsed.hostname) && parsed.pathname === "/local/wps-review") return undefined;
     if (parsed.hostname === "127.0.0.1"
       && parsed.pathname === "/card"
       && parsed.searchParams.has("id")) return undefined;
@@ -156,6 +168,17 @@ function canonicalUserPageUrl(value) {
   } catch {
     return undefined;
   }
+}
+
+async function startupPageSelection(context) {
+  const pages = context.pages().filter(page => canonicalUserPageUrl(page.url()));
+  const visible = await Promise.all(pages.map(async page => ({
+    url: canonicalUserPageUrl(page.url()),
+    visible: await page.evaluate(() => document.visibilityState === "visible").catch(() => false),
+  })));
+  const urls = [...new Set(visible.map(item => item.url).filter(Boolean))];
+  const active = [...new Set(visible.filter(item => item.visible).map(item => item.url).filter(Boolean))];
+  return { urls, activeUrl: active.length === 1 ? active[0] : null };
 }
 
 function normalizeWebOriginStorage(origin, storage) {
@@ -324,14 +347,31 @@ async function captureLiveOrigin(context, origin, isFirefox = false) {
     });
     if (!page) return null;
     try {
-      const live = await page.evaluate((expectedOrigin) => {
+      let live;
+      if (isFirefox) {
+        live = await page.evaluate((expectedOrigin) => {
         const currentOrigin = globalThis.location.origin;
         if (currentOrigin !== expectedOrigin) return { origin: currentOrigin };
         return {
           origin: currentOrigin,
           localStorage: Object.keys(globalThis.localStorage).map((name) => ({ name, value: globalThis.localStorage.getItem(name) })),
         };
-      }, origin);
+        }, origin);
+      } else {
+        const cdp = await context.newCDPSession(page);
+        try {
+          // Read stored entries, not enumerable properties added by page scripts.
+          const response = await cdp.send("DOMStorage.getDOMStorageItems", {
+            storageId: { securityOrigin: origin, isLocalStorage: true },
+          });
+          live = {
+            origin: canonicalWebOrigin(new URL(page.url()).origin),
+            localStorage: response.entries.map(([name, value]) => ({ name, value })),
+          };
+        } finally {
+          await cdp.detach().catch(() => {});
+        }
+      }
       if (live?.origin !== origin) continue;
       let storage = { localStorage: live.localStorage };
       if (origin === TELEGRAM_ORIGIN) {
@@ -1085,25 +1125,10 @@ export async function operatePersistentContext(browser, context, operation, payl
     } finally { await page.close().catch(() => {}); }
   }
   if (operation === "page" && payload.kind === "fingerprint") {
-    const page = await context.newPage();
-    const url = "https://fingerprint.aliasmode.invalid/?__aliasmode_fingerprint__=1";
-    let intercepted = false;
-    const handler = async (route) => {
-      if (route.request().url() !== url) return route.abort();
-      intercepted = true;
-      return route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><title>Fingerprint</title>" });
-    };
-    try {
-      await page.route("**/*", handler);
-      await page.goto(url, { waitUntil: "domcontentloaded", timeout });
-      if (!intercepted || page.url() !== url) throw new Error("fingerprint document was not fulfilled locally");
-      return await page.evaluate(payload.fingerprintScript);
-    } finally {
-      await page.unroute("**/*", handler).catch(() => {});
-      await page.close().catch(() => {});
-    }
+    return capturePrivateFingerprint(context, payload.fingerprintScript, timeout);
   }
   if (operation === "page") {
+    if (payload.kind === "startup-page") return startupPageSelection(context);
     const page = payload.temporary ? await context.newPage() : context.pages()[0] || await context.newPage();
     try {
       if (payload.url) await page.goto(payload.url, { waitUntil: "domcontentloaded", timeout: payload.timeoutMs || 30_000 }).catch(() => {});
@@ -1246,25 +1271,10 @@ async function operate(chromium, operation, payload) {
       } finally { await page.close().catch(() => {}); }
     }
     if (operation === "page" && payload.kind === "fingerprint") {
-      const page = await context.newPage();
-      const url = "https://fingerprint.aliasmode.invalid/?__aliasmode_fingerprint__=1";
-      let intercepted = false;
-      const handler = async (route) => {
-        if (route.request().url() !== url) return route.abort();
-        intercepted = true;
-        return route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><title>Fingerprint</title>" });
-      };
-      try {
-        await page.route("**/*", handler);
-        await page.goto(url, { waitUntil: "domcontentloaded", timeout });
-        if (!intercepted || page.url() !== url) throw new Error("fingerprint document was not fulfilled locally");
-        return await page.evaluate(payload.fingerprintScript);
-      } finally {
-        await page.unroute("**/*", handler).catch(() => {});
-        await page.close().catch(() => {});
-      }
+      return capturePrivateFingerprint(context, payload.fingerprintScript, timeout);
     }
     if (operation === "page") {
+      if (payload.kind === "startup-page") return startupPageSelection(context);
       const page = payload.temporary ? await context.newPage() : context.pages()[0] || await context.newPage();
       try {
         if (payload.url) await page.goto(payload.url, { waitUntil: "domcontentloaded", timeout: payload.timeoutMs || 30_000 }).catch(() => {});

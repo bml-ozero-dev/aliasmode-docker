@@ -23,6 +23,7 @@ import {
 import { harvestCookies, parseCapturedSessionBundle, sessionCaptureSeed } from "./session.ts";
 import { isSafeProfileId } from "./profile-id.ts";
 import type { AutomationHealthEntry } from "./remote-types.ts";
+import { SNAPSHOT_CAPTURE_WARNING } from "./session-status.ts";
 
 function ok(data?: unknown) {
   return Response.json({ code: 0, msg: "success", data: data ?? {} });
@@ -47,7 +48,7 @@ function firefoxPublicFields() {
   return { engine: "firefox" as const, capabilities: FIREFOX_CAPABILITIES };
 }
 
-async function captureFirefoxSession(store: ProfileStore, profileId: string, owner: FirefoxOwner): Promise<void> {
+async function captureFirefoxSession(store: ProfileStore, profileId: string, owner: FirefoxOwner): Promise<boolean> {
   try {
     const bundle = await callFirefoxOwner<string>(owner, "session-capture", {
       captureSeed: sessionCaptureSeed(store.getSessionBundle(profileId) ?? ""),
@@ -55,11 +56,15 @@ async function captureFirefoxSession(store: ProfileStore, profileId: string, own
     parseCapturedSessionBundle(bundle);
     const current = store.getLaunch(profileId);
     if (isFirefoxLaunch(current) && current.firefoxOwner.generation === owner.generation) {
-      store.saveSessionBundle(profileId, bundle);
+      store.saveSessionBundle(profileId, bundle, "capture");
+      return true;
     }
+    store.recordSessionCaptureFailure(profileId, "generation-changed");
   } catch {
     // Preserve the last saved session when capture cannot be confirmed.
+    store.recordSessionCaptureFailure(profileId, "capture-failed");
   }
+  return false;
 }
 
 export interface BrowserLifecycleContext {
@@ -233,11 +238,12 @@ export async function handleRequest(
   if (pathname === "/api/v1/browser/stop") {
     if (!userId) return fail("missing user_id");
     const launch = store.getLaunch(userId);
+    let saved = false;
     if (isFirefoxEngine(launch)) {
-      if (isFirefoxLaunch(launch)) await captureFirefoxSession(store, userId, launch.firefoxOwner);
-    } else await launcher.captureLocalSession(userId);
+      if (isFirefoxLaunch(launch)) saved = await captureFirefoxSession(store, userId, launch.firefoxOwner);
+    } else saved = await launcher.captureLocalSession(userId);
     return (await launcher.stop(userId, launch ?? undefined))
-      ? ok()
+      ? ok({ sessionSnapshot: { ...store.getSessionSnapshotStatus(userId), saved }, ...(!saved ? { warning: SNAPSHOT_CAPTURE_WARNING } : {}) })
       : fail(`browser teardown unconfirmed: ${userId}`);
   }
 

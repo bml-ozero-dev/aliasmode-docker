@@ -1,11 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { SitePasswords, loginOrigin } from "./site-passwords.ts";
 import { platformHomeUrl } from "./launcher.ts";
 import { AUTOFILL_BACKGROUND, AUTOFILL_CONTENT, AUTOFILL_MANIFEST, autofillExtensionDir } from "./autofill-extension.ts";
 import type { ProfileStore } from "./store.ts";
 import { generateTotp } from "./totp.ts";
 import type { LaunchInfo } from "./types.ts";
+import {installPageIdleFiles} from './page-idle-install.mjs';
 
 type Generation = Pick<LaunchInfo, "debugPort" | "startedAt">;
 type Binding = Generation & { profileId: string; token: string; directory: string };
@@ -37,6 +39,7 @@ export class AutofillBridge {
   private server?: ReturnType<typeof Bun.serve>;
   private profiles = new Map<string, Binding>();
   private tokens = new Map<string, Binding>();
+  private sitePasswords = new SitePasswords();
 
   constructor(private store: ProfileStore) {}
 
@@ -79,6 +82,7 @@ export class AutofillBridge {
       writeFileSync(join(directory, "manifest.json"), JSON.stringify(AUTOFILL_MANIFEST));
       writeFileSync(join(directory, "background.js"), AUTOFILL_BACKGROUND);
       writeFileSync(join(directory, "content.js"), AUTOFILL_CONTENT);
+      installPageIdleFiles(directory, launch.profileId);
       writeFileSync(temporary, JSON.stringify({ port: this.port, token: binding.token }), { mode: 0o600 });
       renameSync(temporary, join(directory, "bind.json"));
     } catch {
@@ -106,12 +110,12 @@ export class AutofillBridge {
 
   async handle(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
-    if (path !== "/v1/fields" && path !== "/v1/fill") return json({ ok: false }, 404);
+    if (!["/v1/fields", "/v1/fill", "/v1/remember", "/v1/recall"].includes(path)) return json({ ok: false }, 404);
     if (request.method !== "POST") return json({ ok: false }, 405);
     const authorization = request.headers.get("authorization") ?? "";
     const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
     if (!this.tokens.has(token)) return json({ ok: false, error: "Open AliasMode to use autofill." }, 401);
-    let body: { url?: unknown; field?: unknown } | null;
+    let body: { url?: unknown; field?: unknown; username?: unknown; password?: unknown } | null;
     try { body = await request.json(); } catch { return json({ ok: false }, 400); }
     // Recheck after reading the body: a stop or replacement may have happened meanwhile.
     const binding = this.tokens.get(token);
@@ -120,6 +124,23 @@ export class AutofillBridge {
       return json({ ok: false, error: "Reopen this profile to use autofill." }, 401);
     }
     const profile = this.store.getProfile(binding.profileId);
+    if (path === "/v1/remember" || path === "/v1/recall") {
+      const origin = loginOrigin(body?.url);
+      if (!profile || !origin) return json({ ok: false }, 403);
+      try {
+        if (path === "/v1/remember") {
+          await this.sitePasswords.save(dirname(binding.directory), origin,
+            { username: body?.username as string, password: body?.password as string });
+          return json({ ok: true });
+        }
+        const login = await this.sitePasswords.load(dirname(binding.directory), origin,
+          typeof body?.username === "string" ? body.username : "");
+        if (this.tokens.get(token) !== binding || this.store.getLaunch(binding.profileId)?.startedAt !== binding.startedAt) {
+          return json({ ok: false }, 401);
+        }
+        return json({ ok: true, login });
+      } catch { return json({ ok: false, error: "本机密码保存或读取失败" }, 500); }
+    }
     if (!profile || typeof body?.url !== "string" || !matchesAutofillSite(profile.platform, body.url)) {
       return json({ ok: false, error: "This site does not match the profile's platform." }, 403);
     }

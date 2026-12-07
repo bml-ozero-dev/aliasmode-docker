@@ -21,6 +21,7 @@ export interface NewProfileInput {
   engine?: ProfileEngine;
   name?: string;
   group?: string;
+  tags?: string[];
   /** Account platform: "x.com", "telegram.org", or "" (none). */
   platform?: string;
   username?: string;
@@ -91,6 +92,7 @@ export function buildNewProfile(input: NewProfileInput, exists: (id: string) => 
     accId: "",
     name: (input.name || "").trim() || id, // AdsPower auto-names blank profiles after the id
     group: (input.group || "").trim(),
+    tags: Array.isArray(input.tags) ? [...new Set(input.tags.map(String).map(tag=>tag.trim()).filter(Boolean))] : [],
     platform: (input.platform || "").trim(),
     username: (input.username || "").trim(),
     password: input.password || "",

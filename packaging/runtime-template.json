@@ -1,0 +1,6 @@
+{
+  "port": 50420,
+  "nativeSchedulingProfiles": [],
+  "browserPath": "/opt/google/chrome/google-chrome",
+  "managerSource": "https://github.com/aliasmode/aliasmode"
+}

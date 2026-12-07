@@ -26,8 +26,10 @@ import {
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { dlopen } from "bun:ffi";
+import { Database } from "bun:sqlite";
 import type { CookieRecord, LaunchInfo, Profile } from "./types.ts";
 import type { ProfileStore } from "./store.ts";
+import type { SharedBrowserLibrary } from "./shared-browser.ts";
 import type { AutofillBridge } from "./autofill-bridge.ts";
 import { AUTOFILL_EXTENSION_REVISION, autofillExtensionDir } from "./autofill-extension.ts";
 import { allocatePort } from "./ports.ts";
@@ -36,13 +38,19 @@ export { isMobileUserAgent } from "./fingerprint.ts";
 import { startProxyRelay, type ProxyRelay } from "./proxy-relay.ts";
 import type { SearchProviderBootstrapOptions, SearchProviderSetupResult } from "./search-provider.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
+import { profilePurpose } from './profile-purpose';
+import { profileDataDirectory } from './profile-directory';
 import { captureFingerprint, recordCapture } from "./fingerprint-capture.ts";
 import type { FingerprintSample } from "./diagnose.ts";
-import { applySessionToEndpoint, bundleTabUrls, bundleTelegramClient, canonicalUserPageUrl, parseCapturedSessionBundle, readSessionInSubprocess, sessionCaptureSeed, SessionRestoreError } from "./session.ts";
+import { applySessionToEndpoint, canonicalUserPageUrl, parseCapturedSessionBundle, readSessionInSubprocess, sessionCaptureSeed, SessionRestoreError } from "./session.ts";
 import { resolvePlaywrightRuntime, runPlaywrightWorker } from "./playwright-runtime.ts";
 import { callFirefoxOwner, closeFirefoxOwner, firefoxEndpoint, forgetFirefoxOwner, reserveFirefoxOwner, startFirefoxOwner, type FirefoxOwner } from "./firefox-runtime.ts";
 import { matchFirefoxProcesses } from "./firefox-lifecycle.ts";
 import { FIREFOX_RUNTIME_VERSION } from "./firefox-config.ts";
+import { syncFirefoxTimezone } from "./firefox-config.ts";
+import { lookupVerifiedProxyTimezone } from "./geoip.ts";
+import { PRIVACY_REVISION, PrivacyPolicyError, hardenPreferences, hardenBrowserPreferences, browserPrivacyFlags, chromiumPrivacyFlags, mergeBrowserFeatureFlags, assertPrivateSample, assertBrowserPrivacySample } from "./privacy-policy.mjs";
+import { BASIC_PRIVACY_REVISION, basicPrivacyRule, assertBasicPrivacy, applyBasicPrivacyPreferences, preparePrivacyHelper, type BasicPrivacyConfig } from "./basic-privacy.ts";
 
 // Chromium ignores inline user:pass@ on --proxy-server. Rather than an MV3 extension answering
 // onAuthRequired (whose service worker can't answer reliably during a page-load burst), the browser
@@ -74,12 +82,22 @@ const NATIVE_SESSION_ARTIFACTS = [
 ];
 
 function writeFirefoxStartupPage(userDataDir: string, restoreLastSession: boolean): void {
+  const permissionsPath = join(userDataDir, "permissions.sqlite");
+  if (existsSync(permissionsPath)) {
+    const db = new Database(permissionsPath);
+    try {
+      if (db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='moz_perms'").get()) {
+        db.query("DELETE FROM moz_perms WHERE type='geo'").run();
+      }
+    } finally { db.close(); }
+  }
   const path = join(userDataDir, "user.js");
   const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
   const preserved = existing
     .replace(/^user_pref\("browser\.startup\.page",\s*\d+\);\s*$/gm, "")
+    .replace(/^user_pref\("browser\.sessionstore\.(?:resume_session_once|resume_from_crash)",\s*(?:true|false)\);\s*$/gm, "")
     .trimEnd();
-  writeFileSync(path, `${preserved}${preserved ? "\n" : ""}user_pref("browser.startup.page", ${restoreLastSession ? 3 : 0});\n`);
+  writeFileSync(path, `${preserved}${preserved ? "\n" : ""}user_pref("browser.startup.page", 0);\nuser_pref("browser.sessionstore.resume_session_once", false);\nuser_pref("browser.sessionstore.resume_from_crash", false);\n`);
 }
 
 function supportsFirefoxHost(platform: NodeJS.Platform, arch: string): boolean {
@@ -109,6 +127,7 @@ export type BrowserLaunchFailure =
   | "cdp_readiness";
 
 const PREFLIGHT_GUIDANCE = {
+  privacy_policy: "隐私保护检查未通过：请配置可用的账号代理，并确认出口时区、浏览器语言和定位禁用检查均能通过；已阻止打开账号页面。",
   chromium_setup: "Chrome runtime approval is missing or invalid. Run bun cli.ts setup, then restart AliasMode.",
   firefox_setup: "Firefox runtime approval is missing or invalid. Run bun cli.ts setup, then restart AliasMode.",
   proxy_invalid: "Saved proxy settings are invalid. Edit or clear this profile's proxy.",
@@ -277,6 +296,9 @@ export function isTelegramPlatform(platform: string | undefined): boolean {
  */
 export function platformHomeUrl(platform: string | undefined, telegramClient: "a" | "k" = "k"): string | null {
   const p = (platform || "").trim().toLowerCase();
+  if (["xiaohongshu.com", "www.xiaohongshu.com", "小红书"].includes(p)) return "https://www.xiaohongshu.com/explore";
+  if (["douyin.com", "www.douyin.com", "抖音"].includes(p)) return "https://www.douyin.com/";
+  if (["taobao.com", "www.taobao.com", "淘宝"].includes(p)) return "https://www.taobao.com/";
   if (p === "x.com" || p === "x" || p === "twitter" || p === "twitter.com") return "https://x.com/home";
   if (p === "instagram" || p === "instagram.com" || p === "www.instagram.com") return "https://www.instagram.com/";
   if (p === "facebook" || p === "facebook.com" || p === "www.facebook.com") return "https://www.facebook.com/";
@@ -284,11 +306,18 @@ export function platformHomeUrl(platform: string | undefined, telegramClient: "a
   if (p === "reddit" || p === "reddit.com" || p === "www.reddit.com") return "https://www.reddit.com/";
   if (isTelegramPlatform(p)) return `https://web.telegram.org/${telegramClient}/`;
   if (p === "linkedin.com" || p === "linkedin") return "https://www.linkedin.com/feed/";
-  return null;
+  const input = (platform || "").trim();
+  if (!input || (!/^https?:\/\//i.test(input) && !/^[\w.-]+\.[a-z]{2,}(?::\d+)?(?:\/|$)/i.test(input))) return null;
+  try {
+    const url = new URL(/^https?:\/\//i.test(input) ? input : `https://${input}`);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.href : null;
+  } catch { return null; }
 }
 
 export interface LauncherOptions {
   store: ProfileStore;
+  basicPrivacy?: BasicPrivacyConfig;
+  sharedLibrary?: SharedBrowserLibrary;
   autofill?: AutofillBridge;
   /** Path to the CloakBrowser binary. Defaults to $CLOAKBROWSER_BINARY_PATH. */
   binaryPath?: string;
@@ -309,6 +338,8 @@ export interface LauncherOptions {
   /** Root for persistent per-profile user-data dirs. */
   dataRoot?: string;
   headless?: boolean;
+  /** Headless environments that should use the browser's normal background scheduling. */
+  nativeSchedulingProfiles?: readonly string[];
   portRange?: { start: number; end: number };
   /** Injectable port-bind probe for tests. Defaults to the real bind probe. */
   portProbe?: (port: number) => boolean;
@@ -407,10 +438,14 @@ export interface BrowserOpenOptions {
 }
 
 export interface LaunchStartOptions extends BrowserOpenOptions {
+  /** Explicit diagnostic runs may open probe pages. Ordinary starts stay minimal. */
+  fullStartupDiagnostics?: boolean;
   autoNavigate?: boolean;
+  /** Account-open URLs are fallback pages, not extra tabs beside a restored session. */
+  startupUrlsAsFallback?: boolean;
   /** Cloud/remote coordinators own their session restore instead. */
   restoreLocalSession?: boolean;
-  /** Use Chromium's on-disk last session. Defaults on for Local launches. */
+  /** Legacy compatibility option; fixed-page launches do not restore old tabs. */
   restoreLastSession?: boolean;
   resetStorage?: boolean;
   /** Override the launcher's default mode for this launch generation. */
@@ -621,7 +656,11 @@ export class Launcher {
     promise: Promise<{ key: string; path: string; sha256: string }>;
   };
   private dataRoot: string;
+  private readonly profileDirectories = new Map<string,string>();
+  private basicPrivacy?: BasicPrivacyConfig;
+  private sharedLibrary?: SharedBrowserLibrary;
   private headless: boolean;
+  private readonly nativeSchedulingProfiles: ReadonlySet<string>;
   private portRange: { start: number; end: number };
   private portProbeFn?: (port: number) => boolean;
   private baseArgs: string[];
@@ -713,7 +752,10 @@ export class Launcher {
       if (launch.engine === "firefox" && launch.firefoxOwner) firefoxEndpoint(launch.firefoxOwner);
     }
     this.dataRoot = opts.dataRoot ?? DEFAULT_DATA_ROOT;
+    this.basicPrivacy = opts.basicPrivacy;
+    this.sharedLibrary = opts.sharedLibrary;
     this.headless = opts.headless ?? false;
+    this.nativeSchedulingProfiles = new Set(opts.nativeSchedulingProfiles);
     this.portRange = opts.portRange ?? { start: 9333, end: 9999 };
     this.portProbeFn = opts.portProbe;
     this.baseArgs = opts.baseArgs ?? [];
@@ -775,12 +817,16 @@ export class Launcher {
    */
   userDataDir(profileId: string): string {
     assertSafeProfileId(profileId);
+    const cached=this.profileDirectories.get(profileId);
+    if(cached)return cached;
     const root = resolve(this.dataRoot);
-    const dir = resolve(join(root, profileId));
+    const live=this.store.getLaunch(profileId);
+    const dir = live?.userDataDir ? resolve(live.userDataDir) : profileDataDirectory(root,profileId,profilePurpose(this.store.getProfile(profileId)??undefined,this.store.listAgentTemporary().includes(profileId)));
     const prefix = root.endsWith(sep) ? root : root + sep;
     if (dir === root || !dir.startsWith(prefix)) {
       throw new Error(`profile user-data directory escapes configured root for id ${JSON.stringify(profileId)}`);
     }
+    this.profileDirectories.set(profileId,dir);
     return dir;
   }
 
@@ -865,6 +911,8 @@ export class Launcher {
     }));
     const serialized = JSON.stringify({
       schema: 2,
+      privacyRevision: PRIVACY_REVISION,
+      basicPrivacy: basicPrivacyRule(this.basicPrivacy, profile.id) ? { revision: BASIC_PRIVACY_REVISION, rule: basicPrivacyRule(this.basicPrivacy, profile.id) } : undefined,
       ...(profile.engine === "firefox" ? { engine: "firefox", firefox: profile.firefox } : {}),
       binarySha256,
       host: [this.hostPlatform, this.hostArch],
@@ -947,8 +995,14 @@ export class Launcher {
     headless = this.headless,
     restoreLastSession = false,
   ): string[] {
+    const privacyRule = basicPrivacyRule(this.basicPrivacy, profile.id);
+    assertBasicPrivacy(profile, privacyRule);
     const { chromeArgs } = splitLaunchUrls(launchArgs);
     const forwardedArgs = validateForwardedLaunchArgs(chromeArgs);
+    // Base arguments reach the same command line as API arguments. Apply the
+    // existing allowlist so they cannot override the proxy/DNS/RTC boundary.
+    const baseArgs = this.unsafeDisableIdentityGates ? this.baseArgs
+      : validateForwardedLaunchArgs(this.baseArgs.filter(arg => !arg.startsWith("--restore-last-session")));
     // Open the window at a FRACTION of the profile's resolution (default: 65% width,
     // 90% height → a tall, narrow window so the operator can line several profiles up
     // side by side instead of each browser filling the display. This is only the OS
@@ -966,16 +1020,14 @@ export class Launcher {
       `--window-position=0,0`,
       `--no-first-run`,
       `--no-default-browser-check`,
-      // The session launcher opens the window MINIMIZED (/MIN) so it doesn't steal focus, and a
-      // minimized/occluded Chromium window is treated as backgrounded — it throttles JS timers and
-      // deprioritizes the renderer. That makes the CDP-driven login crawl and blow the 180s reconnect
-      // timeout (the operator saw browsers "only work when clicked" — focusing them un-throttles).
-      // These keep an unfocused window at full speed; they touch only internal scheduling, not any
-      // JS-visible surface, so the fingerprint is unchanged.
       `--disable-background-mode`,
-      `--disable-background-timer-throttling`,
-      `--disable-backgrounding-occluded-windows`,
-      `--disable-renderer-backgrounding`,
+      // Keep minimized login windows responsive during reconnect. Selected headless
+      // workspaces can use normal throttling without changing interactive launches.
+      ...(headless && this.nativeSchedulingProfiles.has(profile.id) ? [] : [
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+      ]),
       // Cap the per-profile HTTP disk cache. Chromium otherwise sizes it from free disk,
       // and across thousands of Cloud profiles that reached 166 GB on one operator's
       // machine. Cookies/site data are separate stores; this only trims asset caching.
@@ -983,12 +1035,13 @@ export class Launcher {
       ...deriveFingerprintFlags(profile),
     ];
     args.push(`--force-webrtc-ip-handling-policy=${webRtcPolicy(profile)}`);
+    if (!this.unsafeDisableIdentityGates) args.push(...browserPrivacyFlags(), ...chromiumPrivacyFlags(profile.proxy));
     // We launch the raw stealth chromium binary, which behaves like stock
     // Chromium: the PRESENCE of --headless (any value, even "false") turns
     // headless ON. So headful = omit the flag entirely; headless = pass it.
     // Headful matches AdsPower (real windows) and avoids the headless signal.
     if (headless) args.push("--headless=new");
-    if (restoreLastSession) args.push("--restore-last-session");
+    // Every fresh window starts at its configured page, never a previous session.
     // Relayed proxies use a loopback HTTP endpoint. Everything else uses the
     // upstream proxy flag directly.
     if (relayPort) args.push(`--proxy-server=http://127.0.0.1:${relayPort}`);
@@ -1001,7 +1054,7 @@ export class Launcher {
     // keeps the set to the built-in helper and assigned extensions. (Proxy auth uses the relay.)
     const extDirs: string[] = [];
     const missingExtensionIds: string[] = [];
-    for (const id of profile.extensions ?? []) {
+    for (const id of privacyRule ? [] : new Set([...(profile.extensions ?? []), ...(this.sharedLibrary?.extensionIds() ?? [])])) {
       const extension = this.store.getExtension(id);
       if (extension) extDirs.push(extension.loadDir);
       else missingExtensionIds.push(id);
@@ -1014,10 +1067,11 @@ export class Launcher {
       );
     }
     const hasAssignedExtensions = extDirs.length > 0;
+    if (privacyRule) extDirs.push(preparePrivacyHelper(userDataDir, privacyRule));
     if (this.autofill) extDirs.unshift(autofillExtensionDir(userDataDir));
     if (extDirs.length) {
       args.push(`--load-extension=${extDirs.join(",")}`);
-      if (hasAssignedExtensions) args.push(`--disable-extensions-except=${extDirs.join(",")}`);
+      if (hasAssignedExtensions || privacyRule) args.push(`--disable-extensions-except=${extDirs.join(",")}`);
     }
     // OWNERSHIP MARKERS ARE LOAD-BEARING: AliasMode contributes its distinct
     // --aliasmode-launcher-pid through baseArgs, while an automation client may
@@ -1025,13 +1079,28 @@ export class Launcher {
     // two namespaces: Automation must be able to reap its abandoned browser after
     // it crashes even when this long-running manager remains alive. Keep base
     // args before caller-supplied ephemeral args as the general override order.
-    args.push(...this.baseArgs, ...forwardedArgs);
-    return args;
+    args.push(...[...baseArgs, ...forwardedArgs].filter(arg => !arg.startsWith("--restore-last-session")));
+    args.push("about:blank");
+    return mergeBrowserFeatureFlags(args);
   }
 
   async navigate(ws: string, urls: string[], replacePages = false): Promise<void> {
     if (urls.length === 0 && !replacePages) return;
     await this.navigateFn(ws, urls, replacePages);
+  }
+
+  /** Account data and identity are committed before any background page request. */
+  private navigateStartupPages(profileId: string, launch: LaunchInfo, urls: string[]): void {
+    if (urls.length === 0) return;
+    // Pin the original endpoint: a late completion must never target a replacement
+    // browser or change its session metadata after this generation is closed.
+    // Login restoration already removed stale pages. Keep any page the user
+    // opens after startup instead of doing a second destructive tab replacement.
+    void this.navigate(launch.ws, urls).then(() => {
+      this.log(`${profileId}: startup navigation completed`);
+    }, () => {
+      this.log(`startup navigation failed for ${profileId} (startup result unchanged; open the site manually)`);
+    });
   }
 
   private identityCertificationKey(profileId: string): string | null {
@@ -1216,7 +1285,7 @@ export class Launcher {
           throw error;
         }
         this.log(`start ${profileId} rejected before launch: ${error instanceof Error ? error.message : String(error)}`);
-        const normalized = new BrowserLaunchError("preflight");
+        const normalized = new BrowserLaunchError("preflight", error instanceof PrivacyPolicyError ? "privacy_policy" : undefined);
         const retained = this.failedStartGeneration(error);
         if (retained) this.rememberFailedStartGeneration(normalized, retained);
         throw normalized;
@@ -1240,14 +1309,24 @@ export class Launcher {
     launchArgs: string[],
     opts: LaunchStartOptions = {},
   ): Promise<LaunchStartResult> {
+    const startupTimingAt = performance.now();
+    let startupLogReady = false;
+    const startupTimingPending: string[] = [];
+    const startupTiming = (stage: string) => {
+      const message = `${profileId}: startup timing ${stage} +${Math.round(performance.now() - startupTimingAt)}ms`;
+      if (startupLogReady) this.log(message);
+      else startupTimingPending.push(message);
+    };
     const { chromeArgs, startupUrls } = splitLaunchUrls(launchArgs);
     const headless = opts.headless ?? this.headless;
     // Reject unsafe ids and switches before touching the profile directory or
     // opening a proxy connection.
     assertSafeProfileId(profileId);
+    startupTiming("request-entered");
     validateForwardedLaunchArgs(chromeArgs);
     let profile = this.store.getProfile(profileId);
     if (!profile) throw new Error(`Unknown profile: ${profileId}`);
+    assertBasicPrivacy(profile, basicPrivacyRule(this.basicPrivacy, profileId));
     if (profile.proxyError) {
       throw new BrowserLaunchError("preflight", "proxy_invalid");
     }
@@ -1270,6 +1349,8 @@ export class Launcher {
     // start is stop + one retry; stop() can now reap that process by its PID,
     // which recovers this run without ever double-launching the profile.
     const pendingSession = opts.restoreLocalSession === false ? null : this.store.getPendingSessionBundle(profileId);
+    let sessionNavigationFailed = false;
+    let startupNavigationUrls: string[] = [];
     let existing = this.store.getLaunch(profileId);
     if (existing && pendingSession) {
       return await this.rejectUnsafeExistingLaunch(profileId, "pending session restore", new SessionRestoreError("origin_storage", "failed"));
@@ -1318,6 +1399,7 @@ export class Launcher {
           profile.engine !== "firefox"
           && !headless
           && !trackedProc
+          && opts.fullStartupDiagnostics===true
           && existing.searchBootstrapRevision !== SEARCH_PROVIDER_BOOTSTRAP_REVISION
         ) {
           this.log(`profile ${profileId} predates safe search setup; restarting it once before reattach`);
@@ -1330,6 +1412,18 @@ export class Launcher {
           existing = null;
         } else {
           const currentWs = liveness.cdpWs!;
+          if (!this.unsafeDisableIdentityGates) {
+            try {
+              const sample = await this.captureFingerprintFn(currentWs);
+              assertBrowserPrivacySample(profile, sample);
+              if (profile.proxy) {
+                const timezone = await lookupVerifiedProxyTimezone(profile.proxy);
+                assertPrivateSample({ ...profile, timezone }, sample);
+              }
+            } catch (error) {
+              return await this.rejectUnsafeExistingLaunch(profileId, "privacy verification", error);
+            }
+          }
           profile = this.requireUnchangedProfile(profileId, profileSnapshot, "live-browser CDP reattach");
           if (trackedProc) this.verifiedExternal.delete(profileId);
           else this.verifiedExternal.set(profileId, {
@@ -1411,6 +1505,15 @@ export class Launcher {
       }
     }
 
+    if (!this.unsafeDisableIdentityGates && profile.proxy) {
+      const timezone = await lookupVerifiedProxyTimezone(profile.proxy!);
+      profile = this.requireUnchangedProfile(profileId, profileSnapshot, "proxy geography verification");
+      profile.timezone = timezone;
+      syncFirefoxTimezone(profile);
+      this.store.upsertProfile(profile);
+      profileSnapshot = JSON.stringify(profile);
+    }
+
     if (profile.engine === "firefox") {
       return this.startFreshFirefox(profile, startupUrls, opts, pendingSession);
     }
@@ -1424,6 +1527,7 @@ export class Launcher {
       throw new BrowserLaunchError("binary_verification");
     }
     const launchBinaryPath = verifiedBinary.path;
+    startupTiming("binary-verified");
 
     const userDataDir = this.userDataDir(profileId);
     const existingUserDataDir = existsSync(userDataDir);
@@ -1434,8 +1538,9 @@ export class Launcher {
     // process holding it. Existing profile directories still require the exact
     // scan before any repair or cleanup touches their files.
     if (existingUserDataDir) await this.reapForeignProfileDirHolders(profileId, userDataDir);
+    startupTiming("profile-ownership-checked");
 
-    const nativeRestoreRequested = !pendingSession && opts.restoreLastSession !== false;
+    const nativeRestoreRequested = false;
     let searchBootstrapRevision: number | undefined;
 
     // Repair a corrupt Preferences before launch. A previous unclean exit (force-kill
@@ -1459,6 +1564,21 @@ export class Launcher {
     // callers; remote mode passes false when the bundle it's about to inject can't restore the login —
     // e.g. a first-migration Telegram open with no hub session — so we never wipe the only local auth).
     this.clearStaleProfileState(profileId, opts.resetStorage ?? true);
+    // A stored browser preference can restore tabs even without a launch flag.
+    const preferencesPath = join(userDataDir, "Default", "Preferences");
+    mkdirSync(dirname(preferencesPath), { recursive: true });
+    const preferences = existsSync(preferencesPath) ? JSON.parse(readFileSync(preferencesPath, "utf8")) : {};
+    if (!this.unsafeDisableIdentityGates) {
+      hardenBrowserPreferences(preferences);
+      if (profile.proxy) hardenPreferences(preferences);
+    }
+    const privacyRule = basicPrivacyRule(this.basicPrivacy, profileId);
+    if (privacyRule) applyBasicPrivacyPreferences(preferences, privacyRule);
+    // The profile helper saves submitted site passwords without a second native prompt.
+    if (this.autofill) preferences.credentials_enable_service = false;
+    preferences.session = { ...preferences.session, restore_on_startup: 5, startup_urls: [] };
+    preferences.pinned_tabs = [];
+    writeFileSync(preferencesPath, JSON.stringify(preferences));
 
     // Only existence is inspected. Chromium owns the opaque session bytes. Check
     // after stale-state cleanup because remote recovery can delete those files.
@@ -1475,6 +1595,7 @@ export class Launcher {
         profileCardUrl(profileId),
       );
     }
+    this.sharedLibrary?.prepareBookmarks(userDataDir);
 
     const port = allocatePort({
       ...this.portRange,
@@ -1520,6 +1641,8 @@ export class Launcher {
         profile, port, userDataDir, chromeArgs, relayPort, headless, restoreLastSession,
       );
       this.log(`launching ${profileId} on port ${port} (seed ${profile.fingerprintSeed})`);
+      startupLogReady = true;
+      for (const message of startupTimingPending) this.log(message);
       launchStartedAt = Date.now();
       this.verifiedExternal.delete(profileId);
       this.clearIdentityCertification(profileId);
@@ -1578,24 +1701,30 @@ export class Launcher {
       });
 
       const ws = await this.waitForCdp(port, proc);
+      startupTiming("browser-connected");
       this.log(`${profileId}: launch stage CDP ready`);
       profile = this.requireUnchangedProfile(profileId, profileSnapshot, "browser startup");
 
+      // Full probes are explicit diagnostics, not part of an ordinary reopen.
       // Record what this browser actually reports, and check it against any
       // attestation an import supplied. Best-effort by construction — see
       // fingerprint-capture.ts. Placed here, before the window label, cookie
       // injection and any navigation, so the probe runs on a blank page rather
       // than an account one: reading canvas and WebGL inside a live x.com tab
       // is exactly the behaviour a detection script watches for.
-      const capturedFingerprint = await recordCapture({
+      startupTiming(opts.fullStartupDiagnostics===true ? "privacy-check-started" : "optional-diagnostics-skipped");
+      const capturedFingerprint = opts.fullStartupDiagnostics===true ? await recordCapture({
+        requireBrowserPrivacy: !this.unsafeDisableIdentityGates,
         profile,
+        requirePrivacy: !this.unsafeDisableIdentityGates && !!profile.proxy,
         capture: () => this.captureFingerprintFn(ws),
         save: (id, observed, verdict) => this.store.saveObservedFingerprint(id, observed, verdict),
         log: (msg) => this.log(msg),
         // Mirrors buildArgs exactly: aliasmode forces the policy whenever the
         // profile has a proxy, so the recorded value must use the same test.
         webrtc: webRtcPolicy(profile),
-      });
+      }) : false;
+      if (opts.fullStartupDiagnostics===true) startupTiming("privacy-check-completed");
       if (capturedFingerprint) {
         // Our own bookkeeping write makes the identity snapshot stale, and the
         // next requireUnchangedProfile would read it as a concurrent edit and
@@ -1607,7 +1736,7 @@ export class Launcher {
       }
 
       const startupTargets = restoreLastSession || SESSION_LAUNCH
-        ? await this.startupPageTargets(port, profileId, restoreLastSession && startupUrls.length === 0)
+        ? await this.startupPageTargets(port, profileId, restoreLastSession && (startupUrls.length === 0 || opts.startupUrlsAsFallback === true))
         : { userUrls: [], profileCardPresent: false, firstRunPresent: false };
       const nativeSessionRestored = restoreLastSession && !!startupTargets?.userUrls.length;
 
@@ -1619,7 +1748,7 @@ export class Launcher {
         }
       }
 
-      if (await this.ensureSearchProvider(profileId, {
+      if (opts.fullStartupDiagnostics===true && await this.ensureSearchProvider(profileId, {
         executablePath: launchBinaryPath,
         executableSha256: verifiedBinary.sha256,
         userDataDir,
@@ -1636,12 +1765,13 @@ export class Launcher {
         }
       }
       profile = this.requireUnchangedProfile(profileId, profileSnapshot, "search provider setup");
+      startupTiming("startup-page-selection-completed");
 
       // Label the window so the operator can tell which account this browser is
       // among many open profiles (the cue AdsPower's panel gave). Registered
       // before navigation so the title script is in place when the platform page
       // loads. Strictly best-effort — never fail or stall a launch on it.
-      if (!this.skipDefaultWindowLabel) {
+      if (opts.fullStartupDiagnostics===true && !this.skipDefaultWindowLabel) {
         try {
           const displayNo = profileDisplayNo(profile.customNo, this.store.getSerial(profileId));
           await this.labelWindowFn(ws, buildWindowLabel(profile.name, displayNo));
@@ -1652,7 +1782,7 @@ export class Launcher {
 
       // Identity card (#3): open the AdsPower-style landing page in its OWN tab (leaves the
       // automation's tab 0 untouched). Native session restore may already contain it.
-      if (SESSION_LAUNCH && startupTargets && !startupTargets.profileCardPresent) {
+      if (opts.fullStartupDiagnostics===true && SESSION_LAUNCH && startupTargets && !startupTargets.profileCardPresent) {
         try {
           await openProfileCardTab(ws, profileCardUrl(profileId));
         } catch (err) {
@@ -1660,20 +1790,27 @@ export class Launcher {
         }
       }
 
+      if (opts.fullStartupDiagnostics===true) startupTiming("window-label-and-profile-card-completed");
       // Restore a pending snapshot authoritatively. Otherwise, import unexpired
       // cookies for every site without replacing cookies already in the browser.
       // Cookie-only import remains best-effort; a failure must not fail the launch.
       profile = this.requireUnchangedProfile(profileId, profileSnapshot, "session injection");
       if (pendingSession) {
-        const home = platformHomeUrl(profile.platform, bundleTelegramClient(pendingSession));
-        const urls = (opts.autoNavigate ?? true)
-          ? startupUrls.length ? startupUrls : !bundleTabUrls(pendingSession).length && home ? [home] : []
-          : [];
+        // Imported sessions restore data only; opening a site is a separate action.
+        const fixed = this.sharedLibrary?.startupUrls(profileId) ?? [];
+        const home = platformHomeUrl(profile.platform);if(!fixed.length&&home)fixed.push(home);
+        startupNavigationUrls = (opts.autoNavigate ?? true) ? startupUrls.length ? startupUrls.slice(0, 8) : fixed : [];
         try {
-          await this.applySessionFn(ws, pendingSession, urls);
+          // Restore login data synchronously, without making homepage requests.
+          // Navigation begins only after the restored session is committed below.
+          await this.applySessionFn(ws, pendingSession, []);
         } catch (error) {
           // Navigation happens after cookies and storage have been restored.
-          if (!(error instanceof SessionRestoreError) || error.operation !== "navigation") throw error;
+          if (!(error instanceof SessionRestoreError) || error.operation !== "navigation") {
+            this.store.recordSessionRestoreFailure(profileId, pendingSession, error instanceof SessionRestoreError ? error.operation : "restore-failed");
+            throw error;
+          }
+          sessionNavigationFailed = true;
           this.log(`${profileId}: session restored, but startup navigation failed; open the site manually`);
         }
         this.requireUnchangedProfile(profileId, profileSnapshot, "session restore");
@@ -1707,22 +1844,17 @@ export class Launcher {
         profile = this.requireUnchangedProfile(profileId, profileSnapshot, "account navigation");
         // Standalone mode has no roamed bundle carrying the last A/K choice, so platformHomeUrl keeps
         // its historical K fallback. Remote mode passes the captured client explicitly (defaulting A).
-        const home = platformHomeUrl(profile.platform);
+        const home = this.sharedLibrary?.startupUrls(profileId) ?? [];
+        const platformHome = platformHomeUrl(profile.platform);if(!home.length&&platformHome)home.push(platformHome);
         // Native artifacts remain authoritative even when the bounded target
         // probe sees no user page. A late restore must not race a platform-home
         // fallback and leave an extra tab beside the restored session.
-        const urlsToOpen = startupUrls.length > 0
-          ? startupUrls
-          : !restoreLastSession && home
-            ? [home]
+        const urlsToOpen = startupUrls.length > 0 && (!opts.startupUrlsAsFallback || !restoreLastSession)
+          ? startupUrls.slice(0, 8)
+          : !restoreLastSession && home.length
+            ? home
             : [];
-        if (urlsToOpen.length > 0) {
-          try {
-            await this.navigate(ws, urlsToOpen);
-          } catch (err) {
-            this.log(`startup navigation failed for ${profileId} (continuing): ${err instanceof Error ? err.message : err}`);
-          }
-        }
+        startupNavigationUrls = urlsToOpen;
       }
 
       // The Windows session helper fills proc.pid asynchronously. CDP can be
@@ -1755,6 +1887,7 @@ export class Launcher {
         }
       }
 
+      startupTiming("login-restore-completed");
       this.requireUnchangedProfile(profileId, profileSnapshot, "launch commit");
       const info: LaunchInfo = {
         profileId,
@@ -1775,7 +1908,10 @@ export class Launcher {
       };
       this.store.recordLaunch(info);
       this.markIdentityCertified(profileId);
-      if (pendingSession) this.store.markSessionRestored(profileId, pendingSession);
+      if (pendingSession) this.store.markSessionRestored(profileId, pendingSession, sessionNavigationFailed);
+      this.log(`${profileId}: launch stage ready (startup pages load in background)`);
+      startupTiming("ready");
+      this.navigateStartupPages(profileId, info, startupNavigationUrls);
       return { ws, port, nativeSessionRestored };
     } catch (err) {
       // Roll back partial state so a failed start can't leak a zombie — including the relay, which
@@ -1900,9 +2036,7 @@ export class Launcher {
       }
     }
     mkdirSync(userDataDir, { recursive: true });
-    const restoreLastSession = !pendingSession && opts.restoreLastSession !== false && [
-      "sessionstore.jsonlz4", "sessionstore-backups/recovery.jsonlz4", "sessionstore-backups/previous.jsonlz4",
-    ].some((file) => existsSync(join(userDataDir, file)));
+    const restoreLastSession = false;
     writeFirefoxStartupPage(userDataDir, restoreLastSession);
     let reserved = false;
     try {
@@ -1953,25 +2087,27 @@ export class Launcher {
         startupStatus = await this.firefoxStatus(launch);
       }
       const nativeSessionRestored = restoreLastSession && startupStatus.pageTargets.some((target) => canonicalUserPageUrl(target.url));
-      const captured = await recordCapture({
+      const captured = opts.fullStartupDiagnostics===true ? await recordCapture({
+        requirePrivacy: !this.unsafeDisableIdentityGates && !!profile.proxy,
         profile, capture: () => this.captureFingerprintFn(launch.ws),
         save: (id, observed, verdict) => this.store.saveObservedFingerprint(id, observed, verdict),
         log: (msg) => this.log(msg), webrtc: webRtcPolicy(profile),
-      });
+      }) : false;
       if (captured) {
         profile = this.store.getProfile(profileId)!;
         snapshot = JSON.stringify(profile);
       }
-      if (!this.skipDefaultWindowLabel) {
+      if (opts.fullStartupDiagnostics===true && !this.skipDefaultWindowLabel) {
         const displayNo = profileDisplayNo(profile.customNo, this.store.getSerial(profileId));
         await this.labelWindowFn(launch.ws, buildWindowLabel(profile.name, displayNo)).catch(() => {});
       }
+      let startupNavigationUrls: string[] = [];
       if (pendingSession) {
-        const home = platformHomeUrl(profile.platform, bundleTelegramClient(pendingSession));
-        const urls = (opts.autoNavigate ?? true)
-          ? startupUrls.length ? startupUrls : !bundleTabUrls(pendingSession).length && home ? [home] : []
-          : [];
-        try { await this.applySessionFn(launch.ws, pendingSession, urls); }
+        // Keep the same data-only import behavior as Chromium.
+        const fixed = this.sharedLibrary?.startupUrls(profileId) ?? [];
+        const home = platformHomeUrl(profile.platform);if(!fixed.length&&home)fixed.push(home);
+        startupNavigationUrls = (opts.autoNavigate ?? true) ? startupUrls.length ? startupUrls.slice(0, 8) : fixed : [];
+        try { await this.applySessionFn(launch.ws, pendingSession, []); }
         catch (error) {
           if (!(error instanceof SessionRestoreError) || error.operation !== "navigation") throw error;
           this.log(`${profileId}: session restored, but startup navigation failed; open the site manually`);
@@ -1980,17 +2116,16 @@ export class Launcher {
         const cookies = profile.cookies.filter(cookieIsCurrent);
         if (cookies.length) await this.ensureCookiesFn(launch.ws, cookies);
         if (opts.autoNavigate ?? true) {
-          const savedTabs = opts.restoreLastSession === false ? [] : bundleTabUrls(this.store.getSessionBundle(profileId) ?? "");
-          const home = platformHomeUrl(profile.platform);
-          const urls = startupUrls.length ? startupUrls : nativeSessionRestored ? [] : savedTabs.length ? savedTabs : home ? [home] : [];
-          await this.navigate(launch.ws, urls).catch(() => {
-            this.log(`${profileId}: startup navigation failed; open the site manually`);
-          });
+          const home = this.sharedLibrary?.startupUrls(profileId) ?? [];
+          const platformHome = platformHomeUrl(profile.platform);if(!home.length&&platformHome)home.push(platformHome);
+          startupNavigationUrls = startupUrls.length ? startupUrls.slice(0, 8) : home;
         }
       }
       this.requireUnchangedProfile(profileId, snapshot, "Firefox launch commit");
       this.markIdentityCertified(profileId);
       if (pendingSession) this.store.markSessionRestored(profileId, pendingSession);
+      this.log(`${profileId}: launch stage ready (startup pages load in background)`);
+      this.navigateStartupPages(profileId, launch, startupNavigationUrls);
       return { ws: launch.ws, port, nativeSessionRestored };
     } catch (error) {
       if (reserved) {
@@ -2898,23 +3033,37 @@ export class Launcher {
   /** Best-effort Local export/managed-close snapshot. Never opens a browser. */
   async captureLocalSession(profileId: string): Promise<boolean> {
     const launch = this.store.getLaunch(profileId);
-    if (!launch) return false;
-    const unchanged = () => this.launchGenerationMatches(profileId, launch)
-      && this.store.getLaunch(profileId)?.ws === launch.ws
-      && !this.startsInFlight.has(profileId) && !this.stopsInFlight.has(profileId)
-      && !this.store.getPendingSessionBundle(profileId);
+    const fail = (reason: import("./session-status.ts").CaptureFailureReason) => {
+      this.store.recordSessionCaptureFailure(profileId, reason);
+      return false;
+    };
+    if (!launch) return fail("not-running");
+    const changed = () => {
+      if (!this.launchGenerationMatches(profileId, launch) || this.store.getLaunch(profileId)?.ws !== launch.ws) return "generation-changed" as const;
+      if (this.startsInFlight.has(profileId) || this.stopsInFlight.has(profileId)) return "busy" as const;
+      if (this.store.getPendingSessionBundle(profileId)) return "restore-pending" as const;
+      return null;
+    };
     try {
-      if (!unchanged() || !await this.certifiedActive(profileId) || !unchanged()) return false;
+      let reason = changed();
+      if (reason) return fail(reason);
+      if (!await this.certifiedActive(profileId)) return fail("identity-unverified");
+      reason = changed();
+      if (reason) return fail(reason);
       const bundle = await this.readSessionFn(launch.ws, {
         captureSeed: sessionCaptureSeed(this.store.getSessionBundle(profileId) ?? ""),
       });
       parseCapturedSessionBundle(bundle);
-      if (!unchanged() || !await this.active(profileId) || !unchanged()) return false;
-      this.store.saveSessionBundle(profileId, bundle);
+      reason = changed();
+      if (reason) return fail(reason);
+      if (!await this.active(profileId)) return fail("identity-unverified");
+      reason = changed();
+      if (reason) return fail(reason);
+      this.store.saveSessionBundle(profileId, bundle, "capture");
       return true;
     } catch {
       this.log(`${profileId}: session snapshot unavailable; keeping the last saved state`);
-      return false;
+      return fail("capture-failed");
     }
   }
 
@@ -3007,18 +3156,14 @@ export class Launcher {
 
     const launch = this.store.getLaunch(profileId);
     if (!launch) throw new Error(`cannot verify survivor ${profileId}: launch record is missing`);
-    if (
-      launch.engine !== "firefox"
-      && launch.headless !== true
-      && !this.procs.has(profileId)
-      && launch.searchBootstrapRevision !== SEARCH_PROVIDER_BOOTSTRAP_REVISION
-    ) {
-      throw new Error(`cannot verify survivor ${profileId}: safe search setup was not attempted`);
-    }
     this.assertStoredLaunchPersona(profile, launch, approvedBinarySha256);
     const generation = `${launch.debugPort}:${launch.startedAt}`;
     profile = this.requireUnchangedProfile(profileId, snapshot, "survivor CDP verification");
     if (!profile.proxy) {
+      if (!this.unsafeDisableIdentityGates && profile.engine !== "firefox") {
+        assertBrowserPrivacySample(profile, await this.captureFingerprintFn(launch.ws));
+        this.requireUnchangedProfile(profileId, snapshot, "survivor privacy verification");
+      }
       this.markIdentityCertified(profileId);
       return;
     }
@@ -3027,6 +3172,12 @@ export class Launcher {
       throw new Error(`cannot verify survivor ${profileId}: launch generation changed before relay restoration`);
     }
     await this.ensureSurvivorRelay(profile, current);
+    if (!this.unsafeDisableIdentityGates) {
+      const timezone = await lookupVerifiedProxyTimezone(profile.proxy!);
+      const sample = await this.captureFingerprintFn(current.ws);
+      assertPrivateSample({ ...profile, timezone }, sample);
+      if (profile.engine !== "firefox") assertBrowserPrivacySample(profile, sample);
+    }
     profile = this.requireUnchangedProfile(profileId, snapshot, "survivor relay restoration");
     current = this.store.getLaunch(profileId);
     if (!current || `${current.debugPort}:${current.startedAt}` !== generation) {
@@ -3046,14 +3197,6 @@ export class Launcher {
       const launch = this.store.getLaunch(profileId);
       if (!launch || `${launch.debugPort}:${launch.startedAt}` !== generation) return null;
       this.assertStoredLaunchPersona(profile, launch, approvedBinarySha256);
-      if (
-        launch.engine !== "firefox"
-        && launch.headless !== true
-        && !this.procs.has(profileId)
-        && launch.searchBootstrapRevision !== SEARCH_PROVIDER_BOOTSTRAP_REVISION
-      ) {
-        throw new Error("safe search setup was not attempted");
-      }
       return null;
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
@@ -3253,7 +3396,7 @@ export class Launcher {
    * window among many open profiles. Uses CDP Browser.setWindowBounds: a
    * minimize→normal cycle which forces the window manager to re-raise + focus.
    */
-  async bringToFront(profileId: string): Promise<void> {
+  async bringToFront(profileId: string, review?: { url: string; view: "guide" | "website" }): Promise<void> {
     const launch = this.store.getLaunch(profileId);
     if (!launch) throw new Error("profile is not running");
     if (launch.engine === "firefox" && launch.firefoxOwner) {
@@ -3261,7 +3404,7 @@ export class Launcher {
       await this.firefoxRuntime.call(launch.firefoxOwner, "bring-to-front", {});
       return;
     }
-    await raiseWindow(launch.ws);
+    await raiseWindow(launch.ws, review);
   }
 
   /**
@@ -3501,6 +3644,7 @@ export class Launcher {
     const dir = this.containedUserDataDir(profileId, "removeUserDataDir");
     if (!dir) return false;
     rmSync(dir, { recursive: true, force: true });
+    this.profileDirectories.delete(profileId);
     return true;
   }
 
@@ -3666,16 +3810,16 @@ export class Launcher {
  * JSON-RPC directly (rather than Playwright) because the raise uses Browser-domain
  * commands: find a page target, get its window, then minimize→normal it.
  */
-function raiseWindow(browserWsUrl: string): Promise<void> {
+function raiseWindow(browserWsUrl: string, review?: { url: string; view: "guide" | "website" }): Promise<void> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(browserWsUrl);
     let nextId = 1;
     const pending = new Map<number, { res: (v: any) => void; rej: (e: Error) => void }>();
-    const send = (method: string, params?: unknown) =>
+    const send = (method: string, params?: unknown, sessionId?: string) =>
       new Promise<any>((res, rej) => {
         const id = nextId++;
         pending.set(id, { res, rej });
-        ws.send(JSON.stringify({ id, method, params: params ?? {} }));
+        ws.send(JSON.stringify({ id, method, params: params ?? {}, ...(sessionId ? {sessionId} : {}) }));
       });
     const done = (err?: Error) => {
       clearTimeout(timer);
@@ -3696,7 +3840,36 @@ function raiseWindow(browserWsUrl: string): Promise<void> {
     ws.onopen = async () => {
       try {
         const { targetInfos } = await send("Target.getTargets");
-        const page = (targetInfos as any[]).find((t) => t.type === "page") ?? (targetInfos as any[])[0];
+        let page = (targetInfos as any[]).find((t) => t.type === "page") ?? (targetInfos as any[])[0];
+        if (review) {
+          const local = new URL(review.url);
+          if (local.protocol !== "http:" || !["localhost", "127.0.0.1"].includes(local.hostname) || local.pathname !== "/local/wps-review") throw new Error("检查页面地址不正确");
+          if (review.view === "guide") {
+            page = (targetInfos as any[]).find(t => t.type === "page" && t.url === review.url);
+            if (!page) {
+              page = (targetInfos as any[]).find(t => {
+                if (t.type !== "page") return false;
+                try {
+                  const old = new URL(t.url);
+                  return old.origin === local.origin && old.pathname === local.pathname
+                    && !!local.searchParams.get('profileId') && old.searchParams.get('profileId') === local.searchParams.get('profileId');
+                } catch { return false; }
+              });
+              if (page) {
+                const attached = await send('Target.attachToTarget',{targetId:page.targetId,flatten:true});
+                try {
+                  const result = await send('Page.navigate',{url:review.url},attached.sessionId);
+                  if (result.errorText) throw new Error('无法更新已有的登录检查页');
+                } finally { await send('Target.detachFromTarget',{sessionId:attached.sessionId}); }
+              }
+            }
+            if (!page) page = await send("Target.createTarget", { url: review.url });
+          } else {
+            page = (targetInfos as any[]).find(t => t.type === "page" && /^https?:/.test(t.url) && !t.url.startsWith(local.origin + "/local/"))
+              ?? (targetInfos as any[]).find(t => t.type === "page" && t.url === "about:blank");
+            if (!page) page = await send("Target.createTarget", { url: "about:blank" });
+          }
+        }
         if (!page) throw new Error("no window to raise");
         const win = await send("Browser.getWindowForTarget", { targetId: page.targetId });
         const windowId = win?.windowId;
@@ -4508,14 +4681,19 @@ function writeIdentityBookmark(userDataDir: string, name: string, url: string): 
   try {
     const dir = join(userDataDir, "Default");
     mkdirSync(dir, { recursive: true });
-    const bookmarks = {
+    const bookmarks = existsSync(join(dir, "Bookmarks")) ? JSON.parse(readFileSync(join(dir, "Bookmarks"), "utf8")) : {
       roots: {
-        bookmark_bar: { children: [{ name, type: "url", url }], name: "Bookmarks bar", type: "folder" },
+        bookmark_bar: { children: [], name: "Bookmarks bar", type: "folder" },
         other: { children: [], name: "Other bookmarks", type: "folder" },
         synced: { children: [], name: "Mobile bookmarks", type: "folder" },
       },
       version: 1,
     };
+    const children = bookmarks.roots.bookmark_bar.children;
+    const identity = children.find((entry: any) => entry.type === "url" && entry.url === url);
+    if (identity) identity.name = name;
+    else children.unshift({ name, type: "url", url });
+    delete bookmarks.checksum;
     writeFileSync(join(dir, "Bookmarks"), JSON.stringify(bookmarks));
     const prefsPath = join(dir, "Preferences");
     let prefs: any = {};

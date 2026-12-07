@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>环境迁移 · 本地账号浏览器</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f7f7f5;color:#232823;font:15px/1.7 system-ui,"Microsoft YaHei",sans-serif}main{max-width:940px;margin:56px auto;padding:0 24px}a{color:#226847}h1{font-size:30px;margin:10px 0}h2{font-size:20px}p{color:#616861}section{padding:24px 0;border-top:1px solid #d8ddd8}label{display:block;margin:10px 0}input[type=password]{display:block;width:100%;max-width:460px;padding:12px;border:1px solid #bbc3bb;border-radius:6px;font:inherit}button{background:#245c40;color:white;border:0;border-radius:6px;padding:12px 20px;font:inherit;cursor:pointer;margin-top:14px}button:disabled{opacity:.5;cursor:wait}.profile{background:white;padding:10px 14px;border:1px solid #e2e6e2;border-radius:6px}.profile small{color:#687168;margin-left:12px}#status{white-space:pre-wrap;background:#edf1ed;padding:16px;min-height:54px;border-radius:6px}.note{font-size:13px;color:#697169}input[type=file]{max-width:100%}
+</style>
+<main><a href="/">← 返回账号管理</a><h1>把浏览器环境带到另一台电脑</h1>
+<p>迁移包使用密码加密。完整迁移包含所选环境的账户资料、代理、固定指纹参数、已安装扩展和已保存的站点会话。未保存可用会话或最近采集失败时，完整迁移会停止导出。</p>
+<p class="note">先在管理面板关闭环境再导出。设备绑定验证、通行密钥及部分网站状态可能需要重新登录。此功能为手动迁移；两台电脑之间尚无全局锁，请交接后只在一台电脑运行同一环境。</p>
+<section><h2>导出环境</h2><div id="profiles">正在读取环境…</div><label><input id="configuration-only" type="checkbox"> 仅迁移环境配置，不含账户登录资料和站点会话</label><p class="note">仅配置迁移仍包含代理设置及扩展文件。会话状态表示已保存的数据，不代表目标网站一定接受登录。</p><label for="export-password">设置迁移密码（至少 12 个字符）</label><input id="export-password" type="password" autocomplete="new-password" minlength="12"><button id="export">加密并下载</button></section>
+<section><h2>导入到本机</h2><p>选择之前导出的加密包。已有同编号的环境或扩展会提示冲突，不会覆盖。</p><input id="package" type="file" accept=".abpack"><label for="import-password">迁移密码</label><input id="import-password" type="password" autocomplete="off"><button id="import">解密并导入</button></section>
+<div id="status" role="status">密码由你保存；忘记密码无法恢复迁移包。</div>
+</main><script>
+const $=id=>document.getElementById(id);let busy=false;
+function snapshotLabel(s){
+  if(!s)return '会话状态未知';
+  const labels={missing:'未保存站点会话',empty:'空快照：无 Cookie 或站点存储','all-cookies-expired':'Cookie 全部过期，无其他站点存储',saved:'已保存站点数据（未验证登录）',invalid:'快照损坏'};
+  const parts=[labels[s.status]||'会话状态未知'];
+  if(s.savedAt)parts.push((s.source==='import'?'导入保存于 ':'保存于 ')+new Date(s.savedAt).toLocaleString());
+  if(s.status!=='missing'&&!s.capturedAt)parts.push('原始采集时间未知');
+  if(s.lastCapture?.status==='failed')parts.push('最近采集失败，保留之前快照');
+  if(s.lastRestore?.status==='failed')parts.push('最近恢复失败');
+  if(s.lastRestore?.status==='restored-navigation-failed')parts.push('数据已恢复，页面打开失败');
+  if(s.restorePending)parts.push('启动后待恢复');
+  return parts.join(' · ');
+}
+const initialProfile=new URLSearchParams(location.search).get("profile");
+async function load(){const r=await fetch('/ui/api/profiles');if(!r.ok)throw Error('无法读取环境');const data=await r.json();const items=data.profiles||[];$('profiles').replaceChildren();if(!items.length){$('profiles').textContent='还没有环境，请先返回管理面板创建。';return}for(const p of items){const label=document.createElement('label');label.className='profile';const c=document.createElement('input');c.type='checkbox';c.value=p.id;c.name='profile';c.checked=p.id===initialProfile;label.append(c,document.createTextNode(' '+(p.name||p.id)));const detail=document.createElement('small');detail.textContent=p.id+' · '+snapshotLabel(p.sessionSnapshot);label.append(detail);$('profiles').append(label)}}
+async function perform(action){if(busy)return;busy=true;document.querySelectorAll('button').forEach(b=>b.disabled=true);$('status').textContent='正在处理，请稍候…';try{await action()}catch(e){$('status').textContent=e.message||'处理失败'}finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false)}}
+$('export').onclick=()=>perform(async()=>{
+  const password=$('export-password').value;if(password.length<12)throw Error('请输入至少 12 个字符的密码');
+  const ids=[...document.querySelectorAll('input[name=profile]:checked')].map(x=>x.value);
+  const configurationOnly=$('configuration-only').checked;
+  const capabilityResponse=await fetch('/local/transfer-capabilities');
+  const capabilities=capabilityResponse.ok?await capabilityResponse.json():{};
+  if(configurationOnly?capabilities.configurationOnly!==true:capabilities.requireSession!==true)throw Error('运行中的服务尚未加载'+(configurationOnly?'仅配置迁移功能':'登录会话迁移校验')+'。请先安排更新服务，再导出。');
+  const r=await fetch('/local/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids,password,configurationOnly,requireSession:!configurationOnly})});
+  if(!r.ok)throw Error((await r.json()).error);
+  if(configurationOnly&&r.headers.get('X-Account-Browser-Session-Status')!=='configuration-only')throw Error('服务未确认仅配置导出，已停止下载。请更新服务后再试。');
+  if(!configurationOnly&&r.headers.get('X-Account-Browser-Session-Required')!=='true')throw Error('服务未确认登录会话迁移校验，已停止下载。请更新服务后再试。');
+  const summary=JSON.parse(r.headers.get('X-Account-Browser-Session-Summary')||'null');
+  const blob=await r.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='浏览器环境-'+new Date().toISOString().slice(0,10)+'.abpack';a.click();setTimeout(()=>URL.revokeObjectURL(url),10000);$('export-password').value='';
+  const lines=['加密包已生成并交给浏览器下载。请另外保存密码。'];
+  if(summary?.configurationOnly)lines.push('本次仅迁移环境配置，未包含账户登录资料或站点会话。');
+  else if(summary){
+    lines.push('含站点存储的环境：'+summary.withStorage+'/'+summary.profiles+'。这不代表网站登录已验证。');
+    if(summary.missing||summary.empty||summary.expired)lines.push('需重新登录或另行保存会话：未保存 '+summary.missing+'，空快照 '+summary.empty+'，Cookie 全过期 '+summary.expired+'。');
+    if(summary.captureFailed)lines.push(summary.captureFailed+' 个环境最近采集失败，本次使用之前的已保存状态。');
+    if(summary.restoreFailed)lines.push(summary.restoreFailed+' 个环境最近恢复失败。');
+    if(summary.unknownCaptureTime)lines.push(summary.unknownCaptureTime+' 个环境的原始采集时间未知。');
+  }else lines.push('服务未提供会话状态；不能据此确认登录态已包含。');
+  $('status').textContent=lines.join('\n');
+});
+$('import').onclick=()=>perform(async()=>{const file=$('package').files[0];if(!file)throw Error('请选择迁移包');if(file.size>180*1024*1024)throw Error('迁移包过大');const r=await fetch('/local/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({package:JSON.parse(await file.text()),password:$('import-password').value})});const data=await r.json();if(!r.ok)throw Error(data.error);$('import-password').value='';$('package').value='';$('status').textContent='已保存 '+data.count+' 个导入环境。启动后才会尝试恢复站点数据；是否保持登录需在目标网站确认。';await load()});
+load().catch(()=>{$('profiles').textContent='无法读取环境，请确认服务正在运行。'});
+</script></html>

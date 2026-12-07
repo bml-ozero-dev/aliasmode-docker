@@ -1,0 +1,3 @@
+export function canOpenUploaded(row:{sync?:{cloudSaved?:boolean|null};local?:{running?:boolean}}){return row.sync?.cloudSaved===true&&row.local?.running!==true}
+export function uploadedLaunchUrl(id:string){if(!/^[a-zA-Z0-9_-]{1,80}$/.test(id))throw Error('账号编号无效');const host=typeof location!=='undefined'&&location.hostname&&location.hostname!=='localhost'?location.hostname:'127.0.0.1';const protocol=typeof location!=='undefined'&&location.protocol==='https:'?'https:':'http:';return `${protocol}//${host}:14800/uploaded/start?id=${encodeURIComponent(id)}`}
+export function openUploadedProfile(id:string){const target=uploadedLaunchUrl(id),view=window.open('','uploaded-remote-'+id);if(!view){location.assign(target);return}try{view.location.assign(target)}catch{}view.focus()}
